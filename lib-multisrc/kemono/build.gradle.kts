@@ -1,11 +1,16 @@
-import keiyoushi.gradle.extensions.baseVersionCode
-
 plugins {
     alias(kei.plugins.multisrc)
 }
 
-baseVersionCode = 24
+keiyoushi {
+    baseVersionCode = 5
+    libVersion = "1.6"
+
+    deeplink {
+        path("/..*/user/..*")
+    }
+}
 
 dependencies {
-    compileOnlyApi("com.squareup.okhttp3:okhttp-brotli:5.0.0-alpha.11")
+    implementation("com.github.gpanther:java-nat-sort:natural-comparator-1.1")
 }
