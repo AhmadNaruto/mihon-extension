@@ -1,12 +1,14 @@
 package eu.kanade.tachiyomi.extension.all.hdoujin
 
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.UpdateStrategy
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.UpdateStrategy
 import kotlinx.serialization.Serializable
-import java.text.SimpleDateFormat
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
-private val dateFormat = SimpleDateFormat("EEEE, d MMM yyyy HH:mm (z)", Locale.ENGLISH)
+private val dateFormat = DateTimeFormatter.ofPattern("EEEE, d MMM yyyy HH:mm (z)", Locale.ENGLISH)
 
 @Serializable
 class MangaDetail(
@@ -69,11 +71,11 @@ class MangaDetail(
         var appended = false
         fun List<String>.joinAndCapitalizeEach(): String? = this.emptyToNull()?.joinToString { it.capitalizeEach() }?.apply { appended = true }
 
-        thumbnail_url = thumbnails.base + thumbnails.main.path
+        thumbnailUrl = thumbnails.base + thumbnails.main.path
 
         author = (circles.emptyToNull() ?: artists).joinToString { it.capitalizeEach() }
         artist = artists.joinToString { it.capitalizeEach() }
-        genre = (artists + circles + parodies + characters + tags + females + males + mixed + other).joinToString { it.capitalizeEach() }
+        genres = (artists + circles + parodies + characters + tags + females + males + mixed + other).map { it.capitalizeEach() }
         description = buildString {
             circles.joinAndCapitalizeEach()?.let {
                 append("Circles: ", it, "\n")
@@ -91,7 +93,7 @@ class MangaDetail(
             if (appended) append("\n")
 
             try {
-                append("Posted: ", dateFormat.format(created_at), "\n")
+                append("Posted: ", dateFormat.format(Instant.ofEpochMilli(created_at).atZone(ZoneId.systemDefault())), "\n")
             } catch (_: Exception) {}
 
             append("Pages: ", thumbnails.entries.size, "\n\n")
@@ -100,8 +102,8 @@ class MangaDetail(
                 append("Alternative Title(s): ", mutableSetOf(subtitle, subtitle_short).filter { !it.isNullOrBlank() }.joinToString { "\n- $it" }, "\n\n")
             }
         }
-        status = SManga.COMPLETED
-        update_strategy = UpdateStrategy.ONLY_FETCH_ONCE
+        status = SManga.Status.COMPLETED
+        updateStrategy = UpdateStrategy.ONLY_FETCH_ONCE
         initialized = true
     }
 
@@ -171,7 +173,7 @@ class Entries(
         fun toSManga() = SManga.create().apply {
             url = "$id/$key"
             title = this@Entry.title
-            thumbnail_url = thumbnail.path
+            thumbnailUrl = thumbnail.path
         }
     }
 

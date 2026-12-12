@@ -1,7 +1,11 @@
-import keiyoushi.gradle.extensions.baseVersionCode
-
 plugins {
     alias(kei.plugins.multisrc)
 }
 
-baseVersionCode = 15
+keiyoushi {
+    baseVersionCode = 2
+
+    deeplink {
+        path("/reader/..*")
+    }
+}

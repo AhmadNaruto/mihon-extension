@@ -1,7 +1,11 @@
-import keiyoushi.gradle.extensions.baseVersionCode
-
 plugins {
     alias(kei.plugins.multisrc)
 }
 
-baseVersionCode = 40
+keiyoushi {
+    baseVersionCode = 46
+
+    deeplink {
+        path("/..*")
+    }
+}

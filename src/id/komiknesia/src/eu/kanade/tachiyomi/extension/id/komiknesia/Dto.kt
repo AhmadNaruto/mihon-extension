@@ -1,9 +1,15 @@
 package eu.kanade.tachiyomi.extension.id.komiknesia
 
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+
+@Serializable
+class EncryptedEnvelopeDto(
+    val data: String,
+    val time: Double,
+)
 
 @Serializable
 class PayloadDto<T>(
@@ -38,7 +44,7 @@ class MangaDto(
     fun toSManga() = SManga.create().apply {
         url = slug
         title = this@MangaDto.title
-        thumbnail_url = cover
+        thumbnailUrl = cover
         author = this@MangaDto.author
         description = buildString {
             sinopsis?.let {
@@ -52,12 +58,12 @@ class MangaDto(
                 }
             }
         }
-        genre = genres?.joinToString { it.name }
+        genres = this@MangaDto.genres?.map { it.name }.orEmpty()
         status = when (this@MangaDto.status?.lowercase()) {
-            "ongoing" -> SManga.ONGOING
-            "completed" -> SManga.COMPLETED
-            "hiatus" -> SManga.ON_HIATUS
-            else -> SManga.UNKNOWN
+            "ongoing" -> SManga.Status.ONGOING
+            "completed" -> SManga.Status.COMPLETED
+            "hiatus" -> SManga.Status.ON_HIATUS
+            else -> SManga.Status.UNKNOWN
         }
     }
 }
@@ -69,12 +75,19 @@ class ChapterDto(
     private val slug: String,
     @SerialName("created_at")
     private val createdAt: DateDto? = null,
+    @SerialName("scheduled_release_at")
+    private val scheduledReleaseAt: DateDto? = null,
 ) {
     fun toSChapter() = SChapter.create().apply {
         url = slug
+        val releaseTime = (scheduledReleaseAt?.time ?: createdAt?.time ?: 0L) * 1000L
+        // Lock logic disabled: despite being marked as premium/locked on the website,
+        // locked chapters can still be fetched directly from the backend API without authorization.
+        // val isLocked = releaseTime > 0L && (System.currentTimeMillis() - releaseTime < 2 * 60 * 60 * 1000L)
+        // name = if (isLocked) "🔒 $title" else title
         name = title
-        chapter_number = number.toFloatOrNull() ?: -1f
-        date_upload = (createdAt?.time ?: 0L) * 1000L
+        chapterNumber = this@ChapterDto.number.toFloatOrNull() ?: -1f
+        dateUpload = releaseTime
     }
 }
 
