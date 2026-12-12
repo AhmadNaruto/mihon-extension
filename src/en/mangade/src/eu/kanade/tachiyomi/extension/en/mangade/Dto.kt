@@ -1,13 +1,13 @@
 package eu.kanade.tachiyomi.extension.en.mangade
 
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import keiyoushi.utils.tryParse
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.utils.tryParseDateTime
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
-import java.text.SimpleDateFormat
+import java.time.format.DateTimeFormatter
 
 @Serializable
 class PayloadDto<T>(
@@ -39,19 +39,19 @@ class MangaDto(
 ) {
     fun toSManga() = SManga.create().apply {
         title = name
-        thumbnail_url = image
+        thumbnailUrl = image
         url = "/$slug?mid=$id"
         description = this@MangaDto.description
-        genre = genreNames?.replace(",", ", ")
+        genres = genreNames?.split(",")?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
         status = when (this@MangaDto.status) {
-            "Ongoing", "Releasing" -> SManga.ONGOING
-            "Completed" -> SManga.COMPLETED
-            "On Hiatus" -> SManga.ON_HIATUS
-            else -> SManga.UNKNOWN
+            "Ongoing", "Releasing" -> SManga.Status.ONGOING
+            "Completed" -> SManga.Status.COMPLETED
+            "On Hiatus" -> SManga.Status.ON_HIATUS
+            else -> SManga.Status.UNKNOWN
         }
     }
 
-    fun toSChapterList(dateFormat: SimpleDateFormat): List<SChapter> = newsChapters.map { it.toSChapter(id, slug, dateFormat) }
+    fun toSChapterList(dateFormat: DateTimeFormatter): List<SChapter> = newsChapters.map { it.toSChapter(id, slug, dateFormat) }
 }
 
 @Serializable
@@ -63,11 +63,11 @@ class ChapterDto(
     @SerialName("published_date") private val publishedDate: String? = null,
     @SerialName("chapter_images") private val chapterImages: List<PageDto> = emptyList(),
 ) {
-    fun toSChapter(mangaId: String, mangaSlug: String?, dateFormat: SimpleDateFormat) = SChapter.create().apply {
+    fun toSChapter(mangaId: String, mangaSlug: String?, dateFormat: DateTimeFormatter) = SChapter.create().apply {
         name = this@ChapterDto.name
-        chapter_number = this@ChapterDto.chapterNumber?.toFloatOrNull() ?: -1f
+        chapterNumber = this@ChapterDto.chapterNumber?.toFloatOrNull() ?: -1f
         url = "/$mangaSlug/$slug?cid=$id&mid=$mangaId"
-        date_upload = dateFormat.tryParse(publishedDate)
+        dateUpload = dateFormat.tryParseDateTime(publishedDate)
     }
 
     fun toPageList(): List<Page> = chapterImages.mapIndexed { index, pageDto ->

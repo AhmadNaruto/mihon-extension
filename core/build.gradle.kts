@@ -20,7 +20,10 @@ android {
 
 dependencies {
     compileOnly(libs.bundles.common)
+    compileOnly(project(":stub"))
 
     testImplementation(libs.bundles.common)
+    testImplementation(project(":stub"))
+    testImplementation(libs.androidx.webkit)
     testImplementation(libs.junit)
 }
