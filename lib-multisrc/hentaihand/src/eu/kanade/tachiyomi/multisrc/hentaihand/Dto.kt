@@ -2,11 +2,13 @@
 
 package eu.kanade.tachiyomi.multisrc.hentaihand
 
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.utils.tryParseDate
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
-import java.text.SimpleDateFormat
+import java.time.format.DateTimeFormatter
 import java.util.Calendar
 import java.util.Locale
 
@@ -17,6 +19,13 @@ import java.util.Locale
 class ResponseDto<T>(
     val data: T,
     val next_page_url: String?,
+)
+
+@Serializable
+class LoginRequestDto(
+    private val username: String,
+    private val password: String,
+    @SerialName("remember_me") private val rememberMe: Boolean,
 )
 
 @Serializable
@@ -47,7 +56,7 @@ class ChapterDto(
     private val updated_at: String?,
 ) {
     companion object {
-        private val DATE_FORMAT = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+        private val DATE_FORMAT = DateTimeFormatter.ofPattern("yyyy-MM-dd", Locale.US)
     }
 
     private fun parseDate(date: String?): Long = if (date == null) {
@@ -57,20 +66,20 @@ class ChapterDto(
             add(Calendar.DATE, -date.filter { it.isDigit() }.toInt())
         }.timeInMillis
     } else {
-        DATE_FORMAT.parse(date)?.time ?: 0
+        DATE_FORMAT.tryParseDate(date)
     }
 
     fun toSChapter(slug: String) = SChapter.create().also { chapter ->
         chapter.url = "$slug/${this.slug}"
         chapter.name = name ?: "Chapter"
-        chapter.date_upload = parseDate(added_at)
+        chapter.dateUpload = parseDate(added_at)
     }
 
     fun toSChapter() = SChapter.create().also { chapter ->
         chapter.url = slug
         chapter.name = "Chapter"
-        chapter.date_upload = parseDate(updated_at)
-        chapter.chapter_number = 1f
+        chapter.dateUpload = parseDate(updated_at)
+        chapter.chapterNumber = 1f
     }
 }
 
@@ -98,19 +107,19 @@ class MangaDto(
     fun toSManga() = SManga.create().also { manga ->
         manga.url = slug.prependIndent("/en/comic/")
         manga.title = title
-        manga.thumbnail_url = image_url
+        manga.thumbnailUrl = image_url
     }
 
     fun toSMangaDetails() = toSManga().also { manga ->
         manga.artist = artists?.toNames()
         manga.author = authors?.toNames() ?: manga.artist
-        manga.genre = listOfNotNull(tags, relationships).flatten().toNames()
+        manga.genres = listOfNotNull(tags, relationships).flatten().map { it.name }
         manga.status = when (status) {
-            "complete" -> SManga.COMPLETED
-            "ongoing" -> SManga.ONGOING
-            "onhold" -> SManga.ONGOING
-            "canceled" -> SManga.COMPLETED
-            else -> SManga.COMPLETED
+            "complete" -> SManga.Status.COMPLETED
+            "ongoing" -> SManga.Status.ONGOING
+            "onhold" -> SManga.Status.ONGOING
+            "canceled" -> SManga.Status.COMPLETED
+            else -> SManga.Status.COMPLETED
         }
         manga.description = listOf(
             Pair("Alternative Title", alternative_title),
@@ -131,4 +140,7 @@ class NameDto(val name: String)
 fun List<NameDto>.toNames() = if (this.isEmpty()) null else this.joinToString { it.name }
 
 @Serializable
-class IdDto(val id: String)
+class IdDto(
+    val id: Int,
+    val name: String,
+)

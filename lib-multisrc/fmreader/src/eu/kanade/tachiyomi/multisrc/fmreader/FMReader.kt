@@ -1,44 +1,38 @@
 package eu.kanade.tachiyomi.multisrc.fmreader
 
 import android.util.Base64
-import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.online.HttpSource
-import eu.kanade.tachiyomi.util.asJsoup
+import keiyoushi.network.Fetch
+import keiyoushi.network.get
+import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
+import keiyoushi.utils.asJsoup
+import keiyoushi.utils.tryParseDate
+import kotlinx.serialization.json.JsonElement
 import okhttp3.Headers
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
-import okhttp3.Request
-import okhttp3.Response
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import org.jsoup.select.Elements
 import java.nio.charset.Charset
-import java.text.ParseException
-import java.text.SimpleDateFormat
+import java.time.format.DateTimeFormatter
 import java.util.Calendar
 import java.util.Locale
 
 /**
  * For sites based on the Flat-Manga CMS
  */
-abstract class FMReader(
-    override val name: String,
-    override val baseUrl: String,
-    override val lang: String,
-    private val dateFormat: SimpleDateFormat = SimpleDateFormat("dd/MM/yyyy", Locale.ENGLISH),
-) : HttpSource() {
+abstract class FMReader : KeiSource() {
 
-    override val supportsLatest = true
+    protected open val dateFormat: DateTimeFormatter = DateTimeFormatter.ofPattern("d/M/yyyy", Locale.ENGLISH)
 
-    override fun headersBuilder() = Headers.Builder().apply {
-        add("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64) Gecko/20100101 Firefox/77.0")
-        add("Referer", baseUrl)
-    }
+    override fun Headers.Builder.configureHeaders(): Headers.Builder = set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:150.0) Gecko/20100101 Firefox/150.0")
 
     protected fun Elements.imgAttr(): String? = getImgAttr(this.firstOrNull())
 
@@ -58,13 +52,15 @@ abstract class FMReader(
 
     open val popularSort = "sort=views"
 
-    override fun popularMangaRequest(page: Int): Request = GET("$baseUrl/$requestPath?listType=pagination&page=$page&$popularSort&sort_type=DESC", headers)
+    protected open fun popularMangaUrl(page: Int) = "$baseUrl/$requestPath?listType=pagination&page=$page&$popularSort&sort_type=DESC"
 
-    override fun searchMangaRequest(page: Int, query: String, filters: FilterList): Request {
+    override suspend fun getPopularMangaList(page: Int) = popularMangaParse(client.get(popularMangaUrl(page), Fetch.DOCUMENT).asJsoup())
+
+    protected open fun searchMangaUrl(page: Int, query: String, filters: FilterList): HttpUrl {
         val url = "$baseUrl/$requestPath?".toHttpUrl().newBuilder()
             .addQueryParameter("name", query)
             .addQueryParameter("page", page.toString())
-        (if (filters.isEmpty()) getFilterList() else filters).forEach { filter ->
+        filters.forEach { filter ->
             when (filter) {
                 is Status -> {
                     val status = arrayOf("", "1", "2")[filter.state]
@@ -97,14 +93,16 @@ abstract class FMReader(
                 else -> {}
             }
         }
-        return GET(url.build(), headers)
+        return url.build()
     }
 
-    override fun latestUpdatesRequest(page: Int): Request = GET("$baseUrl/$requestPath?listType=pagination&page=$page&sort=last_update&sort_type=DESC", headers)
+    override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList) = popularMangaParse(client.get(searchMangaUrl(page, query, filters), Fetch.DOCUMENT).asJsoup())
 
-    override fun popularMangaParse(response: Response): MangasPage {
-        val document = response.asJsoup()
+    protected open fun latestUpdatesUrl(page: Int) = "$baseUrl/$requestPath?listType=pagination&page=$page&sort=last_update&sort_type=DESC"
 
+    override suspend fun getLatestMangaList(page: Int) = popularMangaParse(client.get(latestUpdatesUrl(page), Fetch.DOCUMENT).asJsoup())
+
+    open fun popularMangaParse(document: Document): MangasPage {
         val mangas = document.select(popularMangaSelector()).map { popularMangaFromElement(it) }
 
         // check if there's a next page
@@ -119,10 +117,6 @@ abstract class FMReader(
         return MangasPage(mangas, hasNextPage)
     }
 
-    override fun latestUpdatesParse(response: Response) = popularMangaParse(response)
-
-    override fun searchMangaParse(response: Response) = popularMangaParse(response)
-
     open fun popularMangaSelector() = "div.media, .thumb-item-flow"
 
     open fun latestUpdatesSelector() = popularMangaSelector()
@@ -136,7 +130,7 @@ abstract class FMReader(
             setUrlWithoutDomain(it.attr("abs:href"))
             title = it.text()
         }
-        thumbnail_url = element.select("img, .thumb-wrapper .img-in-ratio").imgAttr()
+        thumbnailUrl = element.select("img, .thumb-wrapper .img-in-ratio").imgAttr()
     }
 
     open fun latestUpdatesFromElement(element: Element): SManga = popularMangaFromElement(element)
@@ -154,6 +148,30 @@ abstract class FMReader(
 
     open fun searchMangaNextPageSelector() = popularMangaNextPageSelector()
 
+    override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
+        if (url.host != baseUrl.toHttpUrl().host) return null
+
+        val document = client.get(url, Fetch.DOCUMENT).asJsoup()
+        val mangaTitle = parseMangaTitle(document) ?: return null
+        return mangaDetailsParse(document).apply {
+            setUrlWithoutDomain(url.toString())
+            title = mangaTitle
+        }
+    }
+
+    protected open fun parseMangaTitle(document: Document): String? = document.selectFirst(".manga-info h1, .manga-info h3")?.text()
+
+    override suspend fun getMangaUpdate(
+        manga: SManga,
+        chapters: List<SChapter>,
+        fetchDetails: Boolean,
+        fetchChapters: Boolean,
+    ): SMangaUpdate {
+        val document = client.get(getMangaUrl(manga), Fetch.DOCUMENT).asJsoup()
+        val details = mangaDetailsParse(document).apply { title = manga.title }
+        return SMangaUpdate(details, fetchChapterList(manga, document))
+    }
+
     // Manga Details Selector
     open val infoElementSelector = "div.row"
     open val mangaDetailsSelectorAuthor = "li a.btn-info"
@@ -165,18 +183,17 @@ abstract class FMReader(
     open val altNameSelector = "li:contains(Other names)"
     open val altName = "Alternative Name" // the alt name already contains ": " eg. ": alt name1, alt name2"
 
-    override fun mangaDetailsParse(response: Response): SManga {
-        val document = response.asJsoup()
+    open fun mangaDetailsParse(document: Document): SManga {
         val infoElement = document.select(infoElementSelector).first()!!
 
         return SManga.create().apply {
             author = infoElement.select(mangaDetailsSelectorAuthor).eachText().filter {
                 it.equals("Updating", true).not()
             }.joinToString().takeIf { it.isNotBlank() }
-            genre = infoElement.select(mangaDetailsSelectorGenre).joinToString { it.text() }
+            genres = infoElement.select(mangaDetailsSelectorGenre).map { it.text() }
             status = parseStatus(infoElement.select(mangaDetailsSelectorStatus).first()?.text())
             description = document.select(mangaDetailsSelectorDescription).text().trim()
-            thumbnail_url = infoElement.select(mangaDetailsSelectorThumbnail).imgAttr()
+            thumbnailUrl = infoElement.select(mangaDetailsSelectorThumbnail).imgAttr()
 
             // add alternative name to manga description
             infoElement.select(altNameSelector).firstOrNull()?.ownText()?.let {
@@ -191,7 +208,7 @@ abstract class FMReader(
     }
 
     // languages: en, vi, tr
-    fun parseStatus(status: String?): Int {
+    fun parseStatus(status: String?): SManga.Status {
         val completedWords = setOf(
             "completed",
             "complete",
@@ -205,15 +222,16 @@ abstract class FMReader(
             "devam ediyor", "Çevirisi Bırakıldı", "Çevirisi Yok",
         )
         return when {
-            status == null -> SManga.UNKNOWN
-            completedWords.any { it.equals(status, ignoreCase = true) } -> SManga.COMPLETED
-            ongoingWords.any { it.equals(status, ignoreCase = true) } -> SManga.ONGOING
-            else -> SManga.UNKNOWN
+            status == null -> SManga.Status.UNKNOWN
+            completedWords.any { it.equals(status, ignoreCase = true) } -> SManga.Status.COMPLETED
+            ongoingWords.any { it.equals(status, ignoreCase = true) } -> SManga.Status.ONGOING
+            else -> SManga.Status.UNKNOWN
         }
     }
 
-    override fun chapterListParse(response: Response): List<SChapter> {
-        val document = response.asJsoup()
+    protected open suspend fun fetchChapterList(manga: SManga, mangaPage: Document): List<SChapter> = chapterListParse(mangaPage)
+
+    open fun chapterListParse(document: Document): List<SChapter> {
         val mangaTitle = document.select(".manga-info h1, .manga-info h3").text()
         return document.select(chapterListSelector()).map { chapterFromElement(it, mangaTitle) }.distinctBy { it.url }
     }
@@ -240,7 +258,7 @@ abstract class FMReader(
                 name = element.attr(chapterNameAttrSelector).substringAfter("$mangaTitle ")
             }
         }
-        date_upload = element.select(chapterTimeSelector).let { dateElement ->
+        dateUpload = element.select(chapterTimeSelector).let { dateElement ->
             if (dateElement.hasText()) {
                 parseRelativeDate(dateElement.text()).takeIf { it != 0L } ?: parseAbsoluteDate(dateElement.text())
             } else {
@@ -313,19 +331,14 @@ abstract class FMReader(
         }
     }
 
-    open fun parseAbsoluteDate(dateStr: String): Long = try {
-        dateFormat.parse(dateStr)?.time ?: 0L
-    } catch (_: ParseException) {
-        0L
-    }
+    open fun parseAbsoluteDate(dateStr: String): Long = dateFormat.tryParseDate(dateStr)
 
     open val pageListImageSelector = "img.chapter-img"
 
-    override fun pageListParse(response: Response): List<Page> {
-        val document = response.asJsoup()
-        return document.select(pageListImageSelector).mapIndexed { i, img ->
-            Page(i, document.location(), img.imgAttr())
-        }
+    override suspend fun getPageList(chapter: SChapter): List<Page> = pageListParse(client.get(getChapterUrl(chapter), Fetch.DOCUMENT).asJsoup())
+
+    open fun pageListParse(document: Document): List<Page> = document.select(pageListImageSelector).mapIndexed { i, img ->
+        Page(i, document.location(), img.imgAttr())
     }
 
     protected fun base64PageListParse(document: Document): List<Page> {
@@ -351,8 +364,6 @@ abstract class FMReader(
         }
     }
 
-    override fun imageUrlParse(response: Response): String = throw UnsupportedOperationException()
-
     private class TextField(name: String, val key: String) : Filter.Text(name)
     private class Status : Filter.Select<String>("Status", arrayOf("Any", "Completed", "Ongoing"))
     class GenreList(genres: List<Genre>) : Filter.Group<Genre>("Genre", genres)
@@ -360,7 +371,7 @@ abstract class FMReader(
     private class SortBy : Filter.Sort("Sorted By", arrayOf("A-Z", "Most vỉews", "Last updated"), Selection(1, false))
 
     // TODO: Country (leftover from original LHTranslation)
-    override fun getFilterList() = FilterList(
+    override fun getFilterList(data: JsonElement?) = FilterList(
         TextField("Author", "author"),
         TextField("Group", "group"),
         Status(),

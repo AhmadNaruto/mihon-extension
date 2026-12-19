@@ -1,43 +1,33 @@
 package eu.kanade.tachiyomi.multisrc.mangawork
 
-import eu.kanade.tachiyomi.network.GET
-import eu.kanade.tachiyomi.network.POST
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.online.HttpSource
-import eu.kanade.tachiyomi.util.asJsoup
+import keiyoushi.network.Fetch
+import keiyoushi.network.get
+import keiyoushi.network.post
 import keiyoushi.network.rateLimit
-import keiyoushi.utils.tryParse
-import okhttp3.Headers
+import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
+import keiyoushi.utils.asJsoup
+import keiyoushi.utils.tryParseDate
+import kotlinx.serialization.json.JsonElement
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.Response
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
-import java.text.SimpleDateFormat
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
-abstract class MangaWork(
-    override val name: String,
-    override val baseUrl: String,
-    final override val lang: String,
-    protected open val chapterDateFormat: SimpleDateFormat = SimpleDateFormat("dd/MM/yyyy", Locale.ROOT),
-) : HttpSource() {
+abstract class MangaWork : KeiSource() {
 
-    override val supportsLatest = true
+    protected open val chapterDateFormat: DateTimeFormatter = DateTimeFormatter.ofPattern("d/M/yyyy", Locale.ROOT)
 
-    override val client: OkHttpClient = network.client.newBuilder()
-        .rateLimit(2)
-        .build()
-
-    override fun headersBuilder(): Headers.Builder = super.headersBuilder()
-        .add("Referer", "$baseUrl/")
+    override fun OkHttpClient.Builder.configureClient() = rateLimit(2)
 
     protected open val seriesPath = "series"
     protected open val mangaPath = "manga"
@@ -100,15 +90,13 @@ abstract class MangaWork(
 
     // ============================== Popular ==============================
 
-    override fun popularMangaRequest(page: Int): Request = buildSeriesRequest(
-        page = page,
-        query = "",
-        filters = FilterList(),
-        defaultOrderValue = popularOrderValue,
-    )
-
-    override fun popularMangaParse(response: Response): MangasPage {
-        val document = response.asJsoup()
+    override suspend fun getPopularMangaList(page: Int): MangasPage {
+        val document = fetchSeriesPage(
+            page = page,
+            query = "",
+            filters = FilterList(),
+            defaultOrderValue = popularOrderValue,
+        )
         val mangas = document.select(popularMangaSelector()).map(::popularMangaFromElement)
         val hasNextPage = popularMangaNextPageSelector()?.let { document.selectFirst(it) != null } ?: false
         return MangasPage(mangas, hasNextPage)
@@ -122,15 +110,13 @@ abstract class MangaWork(
 
     // ============================== Latest ===============================
 
-    override fun latestUpdatesRequest(page: Int): Request = buildSeriesRequest(
-        page = page,
-        query = "",
-        filters = FilterList(),
-        defaultOrderValue = latestOrderValue,
-    )
-
-    override fun latestUpdatesParse(response: Response): MangasPage {
-        val document = response.asJsoup()
+    override suspend fun getLatestMangaList(page: Int): MangasPage {
+        val document = fetchSeriesPage(
+            page = page,
+            query = "",
+            filters = FilterList(),
+            defaultOrderValue = latestOrderValue,
+        )
         val mangas = document.select(latestUpdatesSelector()).map(::latestUpdatesFromElement)
         val hasNextPage = latestUpdatesNextPageSelector()?.let { document.selectFirst(it) != null } ?: false
         return MangasPage(mangas, hasNextPage)
@@ -144,15 +130,13 @@ abstract class MangaWork(
 
     // ============================== Search ===============================
 
-    override fun searchMangaRequest(page: Int, query: String, filters: FilterList): Request = buildSeriesRequest(
-        page = page,
-        query = query,
-        filters = filters,
-        defaultOrderValue = searchOrderValue,
-    )
-
-    override fun searchMangaParse(response: Response): MangasPage {
-        val document = response.asJsoup()
+    override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
+        val document = fetchSeriesPage(
+            page = page,
+            query = query,
+            filters = filters,
+            defaultOrderValue = searchOrderValue,
+        )
         val mangas = document.select(searchMangaSelector()).map(::searchMangaFromElement)
         val hasNextPage = searchMangaNextPageSelector()?.let { document.selectFirst(it) != null } ?: false
         return MangasPage(mangas, hasNextPage)
@@ -168,18 +152,18 @@ abstract class MangaWork(
                 element.selectFirst(mangaEntryTitleSelector)!!.text()
             }
             setUrlWithoutDomain(anchor.absUrl("href"))
-            thumbnail_url = anchor.selectFirst(mangaEntryThumbnailSelector)?.toImageUrl()
+            thumbnailUrl = anchor.selectFirst(mangaEntryThumbnailSelector)?.toImageUrl()
         }
     }
 
     protected open fun searchMangaNextPageSelector(): String? = listNextPageSelector
 
-    private fun buildSeriesRequest(
+    private suspend fun fetchSeriesPage(
         page: Int,
         query: String,
         filters: FilterList,
         defaultOrderValue: String,
-    ): Request {
+    ): Document {
         var orderValue = defaultOrderValue
         var statusValue = ""
         var typeValue = ""
@@ -206,7 +190,7 @@ abstract class MangaWork(
             }
             .build()
 
-        return GET(url, headers)
+        return client.get(url, Fetch.DOCUMENT).asJsoup()
     }
 
     protected open fun buildSeriesUrl(page: Int): String = buildString {
@@ -224,15 +208,29 @@ abstract class MangaWork(
 
     // ============================== Details ==============================
 
-    override fun mangaDetailsParse(response: Response): SManga {
-        val document = response.asJsoup()
+    // details and chapters come from the same page
+    override suspend fun getMangaUpdate(
+        manga: SManga,
+        chapters: List<SChapter>,
+        fetchDetails: Boolean,
+        fetchChapters: Boolean,
+    ): SMangaUpdate {
+        val mangaUrl = getMangaUrl(manga)
+        val document = client.get(mangaUrl, Fetch.DOCUMENT).asJsoup()
+        return SMangaUpdate(
+            mangaDetailsParse(document),
+            if (fetchChapters) chapterListParse(document, mangaUrl) else chapters,
+        )
+    }
+
+    protected open fun mangaDetailsParse(document: Document): SManga {
         val genres = document.select(detailsGenreSelector)
 
         return SManga.create().apply {
             title = document.selectFirst(detailsTitleSelector)!!.text()
-            thumbnail_url = document.selectFirst(detailsThumbnailSelector)?.toImageUrl()
+            thumbnailUrl = document.selectFirst(detailsThumbnailSelector)?.toImageUrl()
             author = document.findInfoValue(detailsAuthorLabel)
-            genre = genres.joinToString { it.text() }.takeIf { it.isNotEmpty() }
+            this.genres = genres.map { it.text() }
             description = document.selectFirst(detailsDescriptionSelector)?.text()
             status = parseStatus(genres.firstOrNull()?.previousElementSibling()?.text())
         }
@@ -246,18 +244,17 @@ abstract class MangaWork(
         ?.text()
         ?.takeIf { it.isNotEmpty() }
 
-    protected open fun parseStatus(status: String?): Int = when (status?.lowercase(Locale.ROOT)) {
-        "publishing", "ongoing", "em andamento" -> SManga.ONGOING
-        "finished", "completed", "concluído", "concluido", "finalizado" -> SManga.COMPLETED
-        "on hold", "on-hold", "hiatus", "em hiato" -> SManga.ON_HIATUS
-        "cancelled", "canceled", "cancelado" -> SManga.CANCELLED
-        else -> SManga.UNKNOWN
+    protected open fun parseStatus(status: String?): SManga.Status = when (status?.lowercase(Locale.ROOT)) {
+        "publishing", "ongoing", "em andamento" -> SManga.Status.ONGOING
+        "finished", "completed", "concluído", "concluido", "finalizado" -> SManga.Status.COMPLETED
+        "on hold", "on-hold", "hiatus", "em hiato" -> SManga.Status.ON_HIATUS
+        "cancelled", "canceled", "cancelado" -> SManga.Status.CANCELLED
+        else -> SManga.Status.UNKNOWN
     }
 
     // ============================= Chapters ==============================
 
-    override fun chapterListParse(response: Response): List<SChapter> {
-        val document = response.asJsoup()
+    protected open suspend fun chapterListParse(document: Document, referer: String): List<SChapter> {
         val chapterContainer = document.selectFirst(chapterContainerSelector)
         val chapters = document.chapterElements().map(::chapterFromElement).toMutableList()
 
@@ -279,20 +276,16 @@ abstract class MangaWork(
 
             val order = currentButton.attr("data-order").ifBlank { defaultChapterOrder }
 
-            client.newCall(
-                chapterListPageRequest(
-                    referer = response.request.url.toString(),
-                    postId = postId,
-                    count = count,
-                    page = page,
-                    order = order,
-                ),
-            ).execute().use { chapterPageResponse ->
-                val chapterPageDocument = chapterPageResponse.asJsoup()
-                chapters += chapterPageDocument.chapterElements().map(::chapterFromElement)
-                currentPage = page.toIntOrNull() ?: currentPage
-                nextButton = chapterPageDocument.findNextChapterPageButton(currentPage)
-            }
+            val chapterPageDocument = fetchChapterListPage(
+                referer = referer,
+                postId = postId,
+                count = count,
+                page = page,
+                order = order,
+            )
+            chapters += chapterPageDocument.chapterElements().map(::chapterFromElement)
+            currentPage = page.toIntOrNull() ?: currentPage
+            nextButton = chapterPageDocument.findNextChapterPageButton(currentPage)
         }
 
         return chapters.distinctBy(SChapter::url)
@@ -305,24 +298,24 @@ abstract class MangaWork(
 
         return SChapter.create().apply {
             name = chapterName
-            chapter_number = chapterNumberRegex.find(chapterName)
+            chapterNumber = chapterNumberRegex.find(chapterName)
                 ?.groupValues
                 ?.get(1)
                 ?.replace(',', '.')
                 ?.toFloatOrNull()
                 ?: -1f
-            date_upload = parseChapterDate(element.chapterDateText())
+            dateUpload = parseChapterDate(element.chapterDateText())
             setUrlWithoutDomain(chapterAnchor.absUrl("href"))
         }
     }
 
-    protected open fun chapterListPageRequest(
+    protected open suspend fun fetchChapterListPage(
         referer: String,
         postId: String,
         count: String,
         page: String,
         order: String,
-    ): Request {
+    ): Document {
         val body = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
             .addFormDataPart("action", chapterAjaxAction)
@@ -332,15 +325,11 @@ abstract class MangaWork(
             .addFormDataPart("order", order)
             .build()
 
-        return POST(
+        return client.post(
             url = buildAdminAjaxUrl(),
-            headers = headersBuilder()
-                .set("Referer", referer)
-                .add("Origin", baseUrl)
-                .add("Accept", "*/*")
-                .build(),
+            fetch = Fetch.XHR.from(referer),
             body = body,
-        )
+        ).asJsoup()
     }
 
     protected open fun buildAdminAjaxUrl(): String = "${baseUrl.trimEnd('/')}/${adminAjaxPath.trimStart('/')}"
@@ -373,12 +362,12 @@ abstract class MangaWork(
         return chapterName.takeIf { it.isNotEmpty() }
     }
 
-    protected open fun parseChapterDate(date: String?): Long = date?.let(chapterDateFormat::tryParse) ?: 0L
+    protected open fun parseChapterDate(date: String?): Long = chapterDateFormat.tryParseDate(date)
 
     // =============================== Pages ===============================
 
-    override fun pageListParse(response: Response): List<Page> {
-        val document = response.asJsoup()
+    override suspend fun getPageList(chapter: SChapter): List<Page> {
+        val document = client.get(getChapterUrl(chapter), Fetch.DOCUMENT).asJsoup()
         val imageUrls = document.select(pageImageSelector)
             .mapNotNull { element -> element.toImageUrl() }
 
@@ -399,8 +388,6 @@ abstract class MangaWork(
         }
     }
 
-    override fun imageUrlParse(response: Response): String = throw UnsupportedOperationException()
-
     protected open fun Element.toImageUrl(): String? = sequenceOf(
         absUrl("src"),
         absUrl("data-src"),
@@ -409,7 +396,7 @@ abstract class MangaWork(
 
     // ============================== Filters ==============================
 
-    override fun getFilterList(): FilterList {
+    override fun getFilterList(data: JsonElement?): FilterList {
         val filters = mutableListOf<Filter<*>>()
 
         getOrderFilterOptions()
