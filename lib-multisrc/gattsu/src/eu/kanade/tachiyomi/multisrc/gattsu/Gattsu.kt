@@ -2,48 +2,38 @@
 
 package eu.kanade.tachiyomi.multisrc.gattsu
 
-import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.online.HttpSource
-import eu.kanade.tachiyomi.util.asJsoup
-import keiyoushi.utils.tryParse
+import keiyoushi.network.Fetch
+import keiyoushi.network.get
+import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
+import keiyoushi.utils.asJsoup
+import keiyoushi.utils.tryParseDate
 import okhttp3.Headers
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
-import okhttp3.Response
+import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
-import java.text.SimpleDateFormat
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
-abstract class Gattsu(
-    override val name: String,
-    override val baseUrl: String,
-    override val lang: String,
-) : HttpSource() {
+abstract class Gattsu : KeiSource() {
 
-    override val supportsLatest = true
+    override fun Headers.Builder.configureHeaders(): Headers.Builder = set("Accept-Language", ACCEPT_LANGUAGE)
 
-    override fun headersBuilder() = Headers.Builder()
-        .add("Accept", ACCEPT)
-        .add("Accept-Language", ACCEPT_LANGUAGE)
-        .add("Referer", baseUrl)
+    // Website does not have a popular, so the latest listing is used instead.
+    override val supportsLatest = false
 
-    // Website does not have a popular, so use latest instead.
-    override fun popularMangaRequest(page: Int): Request = latestUpdatesRequest(page)
+    override suspend fun getLatestMangaList(page: Int): MangasPage = throw UnsupportedOperationException()
 
-    override fun popularMangaParse(response: Response): MangasPage = latestUpdatesParse(response)
-
-    override fun latestUpdatesRequest(page: Int): Request {
+    override suspend fun getPopularMangaList(page: Int): MangasPage {
         val path = if (page == 1) "" else "page/$page"
-        return GET("$baseUrl/$path", headers)
-    }
-
-    override fun latestUpdatesParse(response: Response): MangasPage {
-        val document = response.asJsoup()
+        val document = client.get("$baseUrl/$path", Fetch.DOCUMENT).asJsoup()
         val mangas = document.select(latestUpdatesSelector()).map { element ->
             latestUpdatesFromElement(element)
         }
@@ -58,23 +48,19 @@ abstract class Gattsu(
 
     open fun latestUpdatesFromElement(element: Element): SManga = SManga.create().apply {
         title = element.select("span.thumb-titulo").first()!!.text()
-        thumbnail_url = element.select("span.thumb-imagem img.wp-post-image").first()!!.attr("src")
+        thumbnailUrl = element.select("span.thumb-imagem img.wp-post-image").first()!!.attr("src")
         setUrlWithoutDomain(element.attr("href"))
     }
 
     open fun latestUpdatesNextPageSelector(): String? = "ul.paginacao li.next > a"
 
-    override fun searchMangaRequest(page: Int, query: String, filters: FilterList): Request {
+    override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
         val searchUrl = "$baseUrl/page/$page/".toHttpUrl().newBuilder()
             .addQueryParameter("s", query)
             .addQueryParameter("post_type", "post")
-            .toString()
+            .build()
 
-        return GET(searchUrl, headers)
-    }
-
-    override fun searchMangaParse(response: Response): MangasPage {
-        val document = response.asJsoup()
+        val document = client.get(searchUrl, Fetch.DOCUMENT).asJsoup()
         val mangas = document.select(searchMangaSelector()).map { element ->
             searchMangaFromElement(element)
         }
@@ -91,27 +77,41 @@ abstract class Gattsu(
 
     open fun searchMangaNextPageSelector(): String? = latestUpdatesNextPageSelector()
 
-    override fun mangaDetailsParse(response: Response): SManga = SManga.create().apply {
-        val document = response.asJsoup()
+    override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
+        if (url.host != baseUrl.toHttpUrl().host || url.pathSegments.all(String::isEmpty)) return null
+
+        return mangaDetailsParse(client.get(url, Fetch.DOCUMENT).asJsoup()).apply { setUrlWithoutDomain(url.toString()) }
+    }
+
+    // Details and chapters come from the same page
+    override suspend fun getMangaUpdate(
+        manga: SManga,
+        chapters: List<SChapter>,
+        fetchDetails: Boolean,
+        fetchChapters: Boolean,
+    ): SMangaUpdate {
+        val document = client.get(getMangaUrl(manga), Fetch.DOCUMENT).asJsoup()
+        return SMangaUpdate(mangaDetailsParse(document), chapterListParse(document))
+    }
+
+    open fun mangaDetailsParse(document: Document): SManga = SManga.create().apply {
         val postBox = document.select("div.meio div.post-box").first()!!
 
         title = postBox.select("h1.post-titulo").first()!!.text()
         author = postBox.select("ul.post-itens li:contains(Artista) a").firstOrNull()?.text()
-        genre = postBox.select("ul.post-itens li:contains(Tags) a")
-            .joinToString(", ") { it.text() }
+        genres = postBox.select("ul.post-itens li:contains(Tags) a")
+            .map { it.text() }
         description = postBox.select("div.post-texto p")
             .joinToString("\n\n") { it.text() }
             .replace("Sinopse :", "")
             .trim()
-        status = SManga.COMPLETED
-        thumbnail_url = postBox.select("div.post-capa > img.wp-post-image")
+        status = SManga.Status.COMPLETED
+        thumbnailUrl = postBox.select("div.post-capa > img.wp-post-image")
             .attr("src")
             .withoutSize()
     }
 
-    override fun chapterListParse(response: Response): List<SChapter> {
-        val document = response.asJsoup()
-
+    open fun chapterListParse(document: Document): List<SChapter> {
         if (document.selectFirst(pageListSelector()) == null) {
             return emptyList()
         }
@@ -120,12 +120,12 @@ abstract class Gattsu(
             .map { chapterFromElement(it) }
     }
 
-    open fun chapterListSelector() = "div.meio div.post-box:first-of-type"
+    open fun chapterListSelector() = "div.meio div.post-box:has(h1.post-titulo)"
 
     open fun chapterFromElement(element: Element): SChapter = SChapter.create().apply {
         name = "Capítulo único"
-        scanlator = element.select("ul.post-itens li:contains(Tradutor) a").firstOrNull()?.text()
-        date_upload = element.ownerDocument()!!.select("meta[property=article:published_time]").firstOrNull()
+        scanlators = listOfNotNull(element.selectFirst("ul.post-itens li:contains(Tradutor) a")?.text())
+        dateUpload = element.ownerDocument()!!.select("meta[property=article:published_time]").firstOrNull()
             ?.attr("content")
             .orEmpty()
             .toDate()
@@ -135,24 +135,17 @@ abstract class Gattsu(
     protected open fun pageListSelector(): String = "div.meio div.post-box ul.post-fotos li a > img, " +
         "div.meio div.post-box.listaImagens div.galeriaHtml img"
 
-    override fun pageListParse(response: Response): List<Page> {
-        val document = response.asJsoup()
+    override suspend fun getPageList(chapter: SChapter): List<Page> {
+        val document = client.get(getChapterUrl(chapter), Fetch.DOCUMENT).asJsoup()
         return document.select(pageListSelector())
             .mapIndexed { i, el ->
                 Page(i, document.location(), imageUrl = el.imgAttr().withoutSize())
             }
     }
 
-    override fun imageUrlParse(response: Response): String = throw UnsupportedOperationException()
-
-    override fun imageRequest(page: Page): Request {
-        val imageHeaders = headersBuilder()
-            .add("Accept", ACCEPT_IMAGE)
-            .add("Referer", page.url)
-            .build()
-
-        return GET(page.imageUrl!!, imageHeaders)
-    }
+    override fun getImageRequest(page: Page): Request = super.getImageRequest(page).newBuilder()
+        .header("Referer", page.url)
+        .build()
 
     protected fun Element.imgAttr(): String = if (hasAttr("data-src")) {
         attr("abs:data-src")
@@ -160,20 +153,15 @@ abstract class Gattsu(
         attr("abs:src")
     }
 
-    protected fun String.toDate(): Long = DATE_FORMATTER.tryParse(this.substringBefore("T"))
+    protected fun String.toDate(): Long = DATE_FORMATTER.tryParseDate(this.substringBefore("T"))
 
     protected fun String.withoutSize(): String = this.replace(THUMB_SIZE_REGEX, ".")
 
     companion object {
-        private const val ACCEPT = "text/html,application/xhtml+xml,application/xml;q=0.9," +
-            "image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.9"
-        private const val ACCEPT_IMAGE = "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
         private const val ACCEPT_LANGUAGE = "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7,es;q=0.6,gl;q=0.5"
 
         private val THUMB_SIZE_REGEX = "-\\d+x\\d+\\.".toRegex()
 
-        private val DATE_FORMATTER by lazy {
-            SimpleDateFormat("yyyy-MM-dd", Locale.ENGLISH)
-        }
+        private val DATE_FORMATTER = DateTimeFormatter.ofPattern("yyyy-MM-dd", Locale.ENGLISH)
     }
 }

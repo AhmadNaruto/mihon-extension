@@ -1,278 +1,305 @@
 package eu.kanade.tachiyomi.multisrc.gigaviewer
 
-import android.content.SharedPreferences
+import android.util.Base64
 import androidx.preference.PreferenceScreen
 import androidx.preference.SwitchPreferenceCompat
-import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.source.ConfigurableSource
-import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.online.HttpSource
-import eu.kanade.tachiyomi.util.asJsoup
+import keiyoushi.network.Fetch
+import keiyoushi.network.get
+import keiyoushi.network.post
+import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
+import keiyoushi.utils.GraphQLErrorInterceptor
+import keiyoushi.utils.asJsoup
 import keiyoushi.utils.firstInstance
 import keiyoushi.utils.getPreferencesLazy
+import keiyoushi.utils.graphQLBody
 import keiyoushi.utils.parseAs
+import keiyoushi.utils.parseGraphQLAs
+import keiyoushi.utils.string
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.Request
-import okhttp3.Response
-import okhttp3.ResponseBody.Companion.toResponseBody
-import org.jsoup.nodes.Element
-import java.text.SimpleDateFormat
-import java.util.Calendar
-import java.util.Locale
-import java.util.TimeZone
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.OkHttpClient
 
 // GigaViewer Sources: https://hatena.co.jp/solutions/gigaviewer
-abstract class GigaViewer(
-    override val name: String,
-    override val baseUrl: String,
-    override val lang: String,
-) : HttpSource(),
+abstract class GigaViewer :
+    KeiSource(),
     ConfigurableSource {
-    protected open val dateFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.ROOT).apply { timeZone = TimeZone.getTimeZone("UTC") }
-    protected open val dayTimeZone = TimeZone.getTimeZone("Asia/Tokyo")!!
-    protected open val preferences: SharedPreferences by getPreferencesLazy()
-    protected open val dayOfWeek: String by lazy {
-        Calendar.getInstance(dayTimeZone)
-            .getDisplayName(Calendar.DAY_OF_WEEK, Calendar.LONG, Locale.US)!!
-            .lowercase(Locale.US)
+
+    protected open val apiUrl get() = "$baseUrl/graphql"
+    protected open val preferences by getPreferencesLazy()
+
+    override fun OkHttpClient.Builder.configureClient() = apply {
+        addInterceptor(ImageInterceptor())
+        addInterceptor(GraphQLErrorInterceptor())
     }
 
-    override val supportsLatest = true
+    /**
+     * Series lists shown in popular ordered by their likes, and in latest ordered by their newest episode.
+     *
+     * GigaViewer sites sort their series into lists called serial groups, and each entry here is the database id of one of them.
+     *
+     * To find the id of a group:
+     * 1. Open an episode of a series from that list and take the `data-giga_series` value from the document.
+     * 2. Send this query, then pick the group by its name from the response:
+     * ```
+     * curl https://<site>/graphql -H "Content-Type: application/json" -d '{"query": "{ series(databaseId: \"<data-giga_series>\") { serialGroups { databaseId name } } }"}'
+     * ```
+     *
+     * Genres can also be used:
+     * list them with `-d '{"query": "{ genres { id name } }"}'` and decode the `id` from base64, which gives `Genre:<databaseId>`.
+     */
+    protected open val seriesListIds: List<String> = emptyList()
 
-    override val client = network.client.newBuilder()
-        .addInterceptor(ImageInterceptor())
-        .addInterceptor {
-            // Search returns 404 when no results are found.
-            val request = it.request()
-            val response = it.proceed(request)
-            if (response.code == 404 && request.url.pathSegments.contains(searchPathSegment)) {
-                response.close()
-                return@addInterceptor response.newBuilder()
-                    .code(200)
-                    .message("OK")
-                    .body("".toResponseBody("text/html".toMediaType()))
-                    .build()
-            }
-            response
+    /** Magazines on the site, each of which can be listed as a collection like a series list. */
+    protected open val magazines: List<Magazine> = emptyList()
+
+    // Sites without likes shows 0 for every series, so they keep the order of their lists
+    override suspend fun getPopularMangaList(page: Int): MangasPage {
+        val mangas = fetchSeriesList(seriesListIds)
+            .sortedByDescending { it.likeCount }
+            .mapNotNull { it.toSManga() }
+        return MangasPage(mangas, false)
+    }
+
+    override suspend fun getLatestMangaList(page: Int): MangasPage {
+        val mangas = fetchSeriesList(seriesListIds)
+            .sortedByDescending { it.latestPublishedAt }
+            .mapNotNull { it.toSManga() }
+        return MangasPage(mangas, false)
+    }
+
+    override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
+        if (query.isNotBlank()) {
+            val mangas = client.post(apiUrl, Fetch.XHR, body = graphQLBody(SEARCH_QUERY, variables = SearchVariables(query)))
+                .parseGraphQLAs<SearchResponse>().searchSeries.edges
+                .map { it.node }
+                .sortedBy { it.isVolumeOnly }
+                .mapNotNull { it.toSManga() }
+            return MangasPage(mangas, false)
         }
-        .build()
 
-    override fun headersBuilder() = super.headersBuilder()
-        .add("Origin", baseUrl)
-        .add("Referer", "$baseUrl/")
-
-    // Popular
-    override fun popularMangaRequest(page: Int): Request = GET("$baseUrl/series", headers)
-
-    override fun popularMangaParse(response: Response): MangasPage {
-        val document = response.asJsoup()
-        val mangas = document.select(popularMangaSelector).map(::popularMangaFromElement)
-        val hasNextPage = popularMangaNextPageSelector?.let { document.selectFirst(it) != null } ?: false
-        return MangasPage(mangas, hasNextPage)
+        val filter = filters.firstInstance<CollectionFilter>()
+        // Magazines are collections too, but their chapters come from the issue endpoint.
+        val mangas = if (filter.isMagazineList()) fetchMagazineListings() else fetchCollection(filter.value)
+        return MangasPage(mangas, false)
     }
 
-    protected open val popularMangaSelector: String = "ul.series-list li a"
-    protected open val popularMangaNextPageSelector: String? = null
+    /** Whether the selected option lists magazines instead of a series list. */
+    private fun CollectionFilter.isMagazineList(): Boolean = magazines.isNotEmpty() &&
+        value.isNotEmpty() &&
+        value.all { id -> magazines.any { it.url == id } }
 
-    protected open fun popularMangaFromElement(element: Element): SManga = SManga.create().apply {
-        title = element.selectFirst("h2.series-list-title")!!.text()
-        thumbnail_url = element.selectFirst("div.series-list-thumb img")?.absUrl("data-src")
-        setUrlWithoutDomain(element.absUrl("href"))
+    protected open suspend fun fetchCollection(ids: List<String>): List<SManga> = fetchSeriesList(ids).mapNotNull { it.toSManga() }
+
+    protected open suspend fun fetchSeriesList(ids: List<String>): List<SeriesListItem> {
+        val variables = ids.withIndex().associate { (i, id) ->
+            val nodeId = if (':' in id) id else "SerialGroup:$id"
+            "id$i" to Base64.encodeToString(nodeId.encodeToByteArray(), Base64.NO_WRAP)
+        }
+
+        return client.post(apiUrl, Fetch.XHR, body = graphQLBody(seriesListQuery(variables.keys), variables = variables))
+            .parseGraphQLAs<Map<String, SeriesListNode>>()
+            .values
+            .flatMap { node -> node.series.edges.map { it.node } }
+            .distinctBy { it.databaseId }
     }
 
-    // Latest
-    override fun latestUpdatesRequest(page: Int): Request = popularMangaRequest(page)
-
-    override fun latestUpdatesParse(response: Response): MangasPage {
-        val document = response.asJsoup()
-        val mangas = document.select(latestUpdatesSelector).map(::latestUpdatesFromElement)
-        val hasNextPage = latestUpdatesNextPageSelector?.let { document.selectFirst(it) != null } ?: false
-        return MangasPage(mangas, hasNextPage)
+    /**
+     * Sets the url of an entry from a website list. These lists only link to an episode,
+     * but a series thumbnail has the series id at the start of its file name.
+     * Thumbnails from `cdn-scissors.gigaviewer.com` contain that url as their last path segment.
+     * Without a series thumbnail, the episode path is used instead and [getMangaUpdate] looks up its series.
+     */
+    protected fun SManga.setSeriesUrl(episodeUrl: String, thumbnailUrl: String?) {
+        val path = episodeUrl.toHttpUrl().encodedPath
+        val thumbnail = thumbnailUrl?.toHttpUrlOrNull()?.let { it.pathSegments.last().toHttpUrlOrNull() ?: it }
+        val seriesId = thumbnail?.pathSegments?.takeLast(2)
+            ?.takeIf { it.first().startsWith("series-") }
+            ?.last()?.substringBefore("-")
+        url = seriesId ?: path
+        memo = buildJsonObject {
+            put("path", path)
+        }
     }
 
-    protected open val latestUpdatesSelector: String = "h2.series-list-date-week.$dayOfWeek + ul.series-list li a"
-    protected open val latestUpdatesNextPageSelector: String? = null
+    override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
+        if (url.host != baseUrl.toHttpUrl().host) return null
+        if (url.pathSegments.first() == "magazine") return magazineByIssueUrl(url)
+        if (url.pathSegments.first() !in listOf("episode", "volume")) return null
+        return fetchSeries(fetchSeriesId(url.toString())).toSManga()
+    }
 
-    protected open fun latestUpdatesFromElement(element: Element): SManga = popularMangaFromElement(element)
+    private suspend fun magazineByIssueUrl(url: HttpUrl): SManga? {
+        if (magazines.isEmpty()) return null
+        val aggregateId = client.get(url, Fetch.DOCUMENT).asJsoup()
+            .selectFirst(".js-readable-products-pagination")?.attr("data-aggregate-id")
+            ?: return null
+        val magazine = magazines.firstOrNull { it.databaseId == aggregateId } ?: return null
+        return magazine.toSManga(url.encodedPath)
+    }
 
-    // Search
-    override fun searchMangaRequest(page: Int, query: String, filters: FilterList): Request {
-        if (query.isNotEmpty()) {
-            val url = "$baseUrl/$searchPathSegment".toHttpUrl().newBuilder().apply {
-                addQueryParameter("q", query)
-                if (page > 1) {
-                    addQueryParameter("page", page.toString())
+    override fun getMangaUrl(manga: SManga): String = baseUrl + manga.memo["path"]!!.string
+
+    override suspend fun getMangaUpdate(
+        manga: SManga,
+        chapters: List<SChapter>,
+        fetchDetails: Boolean,
+        fetchChapters: Boolean,
+    ): SMangaUpdate {
+        val magazine = magazines.firstOrNull { it.url == manga.url }
+        if (magazine != null) return magazineUpdate(manga, magazine, chapters, fetchDetails, fetchChapters)
+
+        val seriesId = if (manga.url.startsWith("/")) fetchSeriesId(baseUrl + manga.url) else manga.url // for old url compatibility
+        val series = fetchSeries(seriesId)
+
+        return SMangaUpdate(
+            manga = { series.toSManga() },
+            chapters = {
+                if (fetchChapters) {
+                    val hideLocked = preferences.getBoolean(HIDE_LOCKED_PREF_KEY, false)
+                    val hideUnavailable = preferences.getBoolean(HIDE_UNAVAILABLE_PREF_KEY, false)
+                    val products = coroutineScope {
+                        val episodes = async { fetchReadableProducts(seriesId, "episode", series.episodes.totalCount) }
+                        val volumes = async { fetchReadableProducts(seriesId, "volume", series.volumes.totalCount) }
+                        episodes.await() + volumes.await()
+                    }
+                    products
+                        .filterNot { (hideLocked && it.isLocked) || (hideUnavailable && it.isUnavailable()) }
+                        .map { it.toSChapter(it.isUnavailable()) }
+                } else {
+                    chapters
                 }
-            }.build()
-            return GET(url, headers)
-        }
+            },
+        )
+    }
 
-        val path = filters.firstInstance<CollectionFilter>().selected.path
-        val url = "$baseUrl/series".toHttpUrl().newBuilder().apply {
-            if (path.isNotBlank()) {
-                addPathSegments(path)
+    private fun magazineUpdate(
+        manga: SManga,
+        magazine: Magazine,
+        chapters: List<SChapter>,
+        fetchDetails: Boolean,
+        fetchChapters: Boolean,
+    ) = SMangaUpdate(
+        manga = {
+            if (fetchDetails) {
+                val newest = fetchNewestIssue(magazine)
+                newest?.let { magazine.toSManga("/magazine/${it.readableProductId}", it.thumbnailUri) } ?: manga
+            } else {
+                manga
             }
+        },
+        chapters = {
+            if (fetchChapters) {
+                fetchMagazineIssues(magazine.databaseId)
+                    // Back issues are sold one by one, so there can be hundreds of locked ones.
+                    .filterNot { it.isLocked || it.isUnavailable() }
+                    .map { it.toSChapter(it.isUnavailable(), titlePrefix = magazine.title) }
+            } else {
+                chapters
+            }
+        },
+    )
+
+    /** Fetches pages concurrently because an archive can hold hundreds of issues. */
+    private suspend fun fetchMagazineIssues(aggregateId: String): List<ReadableProduct> = coroutineScope {
+        // The page size isn't in the response, and it differs between types.
+        val issues = fetchReadableProductsPage(aggregateId, "magazine", 0).toMutableList()
+        val pageSize = issues.size
+        while (pageSize > 0) {
+            val offsets = (0 until MAGAZINE_PAGE_CONCURRENCY).map { issues.size + it * pageSize }
+            val pages = offsets
+                .map { offset -> async { fetchReadableProductsPage(aggregateId, "magazine", offset) } }
+                .awaitAll()
+            // The first short page ends the archive.
+            val last = pages.indexOfFirst { it.size < pageSize }
+            pages.take(if (last < 0) pages.size else last + 1).forEach { issues += it }
+            if (last >= 0) break
         }
-            .build()
-        return GET(url, headers)
+        issues
     }
 
-    override fun searchMangaParse(response: Response): MangasPage {
-        if (response.request.url.pathSegments.contains(searchPathSegment)) {
-            val document = response.asJsoup()
-            val mangas = document.select(searchMangaSelector).map(::searchMangaFromElement)
-            val hasNextPage = searchMangaNextPageSelector?.let { document.selectFirst(it) != null } ?: false
-            return MangasPage(mangas, hasNextPage)
+    /** Lists each magazine with its newest issue as the cover. */
+    private suspend fun fetchMagazineListings(): List<SManga> = magazines.mapNotNull { magazine ->
+        val newest = fetchNewestIssue(magazine) ?: return@mapNotNull null
+        magazine.toSManga("/magazine/${newest.readableProductId}", newest.thumbnailUri)
+    }
+
+    private suspend fun fetchNewestIssue(magazine: Magazine): ReadableProduct? = fetchReadableProducts(magazine.databaseId, "magazine", count = 1).firstOrNull()
+
+    private suspend fun fetchSeriesId(url: String): String = client.get(url, Fetch.DOCUMENT).asJsoup().selectFirst("script.js-valve")!!.attr("data-giga_series")
+
+    private suspend fun fetchSeries(id: String): SeriesDetails = client.post(apiUrl, Fetch.XHR, body = graphQLBody(SERIES_QUERY, variables = SeriesVariables(id))).parseGraphQLAs<SeriesResponse>().series
+
+    private suspend fun fetchReadableProducts(aggregateId: String, type: String, count: Int): List<ReadableProduct> {
+        val products = mutableListOf<ReadableProduct>()
+        while (products.size < count) {
+            val page = fetchReadableProductsPage(aggregateId, type, products.size)
+            if (page.isEmpty()) break
+            products += page
         }
-        return popularMangaParse(response)
+        return products
     }
 
-    protected open val searchMangaSelector = "ul.search-series-list li, ul.series-list li"
-    protected open val searchPathSegment = "search"
-    protected open val searchMangaNextPageSelector: String? = null
-
-    protected open fun searchMangaFromElement(element: Element): SManga = SManga.create().apply {
-        title = element.selectFirst("div.title-box p.series-title")!!.text()
-        thumbnail_url = element.selectFirst("div.thmb-container a img")?.absUrl("src")
-        setUrlWithoutDomain(element.selectFirst("div.thmb-container a")!!.absUrl("href"))
-    }
-
-    // Details
-    protected open val mangaDetailsInfoSelector: String = "section.series-information div.series-header"
-
-    override fun mangaDetailsParse(response: Response): SManga {
-        val document = response.asJsoup()
-        return SManga.create().apply {
-            val infoElement = document.selectFirst(mangaDetailsInfoSelector)!!
-            title = infoElement.selectFirst("h1.series-header-title")!!.text()
-            author = infoElement.selectFirst("h2.series-header-author")?.text()
-            description = infoElement.selectFirst("p.series-header-description")?.text()
-            thumbnail_url = infoElement.selectFirst("div.series-header-image-wrapper img")?.absUrl("data-src")
-        }
-    }
-
-    // Chapters
-    protected open fun paginatedChaptersRequest(referer: String, aggregateId: String, offset: Int, type: String = "episode"): Response {
-        val newHeaders = super.headersBuilder()
-            .set("Referer", referer)
-            .build()
-
-        val apiUrl = "$baseUrl/api/viewer/pagination_readable_products".toHttpUrl().newBuilder()
+    private suspend fun fetchReadableProductsPage(aggregateId: String, type: String, offset: Int): List<ReadableProduct> {
+        val url = "$baseUrl/api/viewer/pagination_readable_products".toHttpUrl().newBuilder()
             .addQueryParameter("type", type)
             .addQueryParameter("aggregate_id", aggregateId)
             .addQueryParameter("sort_order", "desc")
             .addQueryParameter("offset", offset.toString())
             .build()
-
-        val request = GET(apiUrl, newHeaders)
-        val response = client.newCall(request).execute()
-        return response
+        return client.get(url, Fetch.XHR).parseAs<List<ReadableProduct>>()
     }
 
-    override fun chapterListParse(response: Response): List<SChapter> {
-        val document = response.asJsoup()
-        val referer = response.request.url.toString()
-        val aggregateId = document.selectFirst("script.js-valve")?.attr("data-giga_series")
-            ?: document.selectFirst(".js-readable-products-pagination")!!.attr("data-aggregate-id")
-        val hideLocked = preferences.getBoolean(HIDE_LOCKED_PREF_KEY, false)
-        val hideUnavailable = preferences.getBoolean(HIDE_UNAVAILABLE_PREF_KEY, false)
-        val chapters = mutableListOf<SChapter>()
+    /** Whether a chapter can't be read at all. It then gets a 🔒 and "Hide Unavailable Chapters" removes it. */
+    protected open fun ReadableProduct.isUnavailable(): Boolean = purchaseInfo.unavailable
 
-        fun fetchChapters(type: String) {
-            var offset = 0
-            val isVolume = type == "volume"
+    override fun getChapterUrl(chapter: SChapter): String = "$baseUrl/${chapter.memo["type"]!!.string}/${chapter.url}"
 
-            // repeat until the offset is too large to return any chapters, resulting in an empty list
-            while (true) {
-                // make request
-                val result = paginatedChaptersRequest(referer, aggregateId, offset, type)
-                val resultData = result.parseAs<List<GigaViewerPaginationReadableProduct>>()
+    override suspend fun getPageList(chapter: SChapter): List<Page> {
+        val pageStructure = client.get(getChapterUrl(chapter), Fetch.DOCUMENT).asJsoup()
+            .selectFirst("script#episode-json")!!.attr("data-value")
+            .parseAs<ViewerDto>().readableProduct.pageStructure
+            ?: return emptyList()
 
-                if (resultData.isEmpty()) break
-
-                resultData.asSequence().filter {
-                    when (it.status?.label) {
-                        "unpublished" -> !hideUnavailable
-                        "is_rentable", "is_purchasable", "is_rentable_and_subscribable" -> !hideLocked
-                        else -> true
-                    }
-                }.map {
-                    it.toSChapter(dateFormat, isVolume)
-                }.toCollection(chapters)
-
-                // increase offset
-                offset += resultData.size
-            }
-        }
-
-        // Fetch both types
-        fetchChapters("episode")
-        fetchChapters("volume")
-
-        return chapters
-    }
-
-    // Pages
-    override fun pageListParse(response: Response): List<Page> {
-        val document = response.asJsoup()
-        val episode = document.selectFirst("script#episode-json")!!.attr("data-value")
-        val results = episode.parseAs<GigaViewerEpisodeDto>()
-        val page = results.readableProduct.pageStructure
-        if (page == null || page.pages.isEmpty()) {
-            throw Exception("This chapter is either unavailable or must be purchased.")
-        }
-
-        val isScrambled = page.choJuGiga == "baku"
-
-        return page.pages
-            .filter { it.type == "main" && !it.src.isNullOrBlank() }
+        val isScrambled = pageStructure.choJuGiga == "baku"
+        // Publisher layouts use page types other than "main".
+        val isMagazine = chapter.memo["type"]?.string == "magazine"
+        return pageStructure.pages
+            .filter { it.src != null && (isMagazine || it.type == "main") }
             .mapIndexed { i, page ->
-                val imageUrl = page.src!!.toHttpUrl().newBuilder().apply {
-                    if (isScrambled) {
-                        fragment("scramble")
-                    }
-                }.build().toString()
-                Page(i, document.location(), imageUrl)
+                val src = page.src!!
+                Page(i, imageUrl = if (isScrambled) "$src#scramble" else src)
             }
     }
 
-    override fun imageRequest(page: Page): Request {
-        val newHeaders = super.headersBuilder()
-            .set("Referer", page.url)
-            .build()
-        return GET(page.imageUrl!!, newHeaders)
-    }
-
-    override fun imageUrlParse(response: Response): String = throw UnsupportedOperationException()
-
-    // Filters
-    override fun getFilterList(): FilterList {
-        val collections = getCollections()
-        return if (collections.isNotEmpty()) {
-            FilterList(CollectionFilter(collections))
+    override fun getFilterList(data: JsonElement?): FilterList {
+        val options = getFilterOptions()
+        return if (options.isNotEmpty()) {
+            FilterList(CollectionFilter(options))
         } else {
             FilterList()
         }
     }
 
-    protected open class Collection(val name: String, val path: String) {
-        override fun toString(): String = name
-    }
+    /**
+     * Filter options, each a label and the series lists it shows.
+     * The ids are found as described in [seriesListIds].
+     */
+    protected open fun getFilterOptions(): List<Pair<String, List<String>>> = emptyList()
 
-    protected open class CollectionFilter(val collections: List<Collection>) : Filter.Select<Collection>("コレクション", collections.toTypedArray()) {
-        open val selected: Collection
-            get() = collections[state]
-    }
-
-    protected open fun getCollections(): List<Collection> = emptyList()
-
-    // Preferences
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
         SwitchPreferenceCompat(screen.context).apply {
             key = HIDE_LOCKED_PREF_KEY
@@ -290,5 +317,26 @@ abstract class GigaViewer(
     companion object {
         private const val HIDE_LOCKED_PREF_KEY = "hide_locked"
         private const val HIDE_UNAVAILABLE_PREF_KEY = "hide_unavailable"
+
+        private const val MAGAZINE_PAGE_CONCURRENCY = 5
     }
+}
+
+/** A magazine identified by the `data-aggregate-id` shared by its issue pages. */
+class Magazine(
+    val databaseId: String,
+    val title: String,
+) {
+    val url: String
+        get() = "/magazine/$databaseId"
+
+    /** [path] is the newest issue's path; magazines have no series page. */
+    fun toSManga(path: String, thumbnail: String? = null) = SManga(
+        url = url,
+        title = title,
+        thumbnailUrl = thumbnail,
+        memo = buildJsonObject {
+            put("path", path)
+        },
+    )
 }

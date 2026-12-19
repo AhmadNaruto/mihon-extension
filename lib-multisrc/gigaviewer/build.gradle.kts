@@ -1,7 +1,12 @@
-import keiyoushi.gradle.extensions.baseVersionCode
-
 plugins {
     alias(kei.plugins.multisrc)
 }
 
-baseVersionCode = 9
+keiyoushi {
+    baseVersionCode = 3
+
+    deeplink {
+        path("/episode/..*")
+        path("/volume/..*")
+    }
+}
