@@ -1,114 +1,129 @@
 package eu.kanade.tachiyomi.multisrc.mangacatalog
 
-import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.online.HttpSource
-import eu.kanade.tachiyomi.util.asJsoup
-import okhttp3.Request
-import okhttp3.Response
+import keiyoushi.network.Fetch
+import keiyoushi.network.get
+import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
+import keiyoushi.utils.MarkdownDescription
+import keiyoushi.utils.asJsoup
+import keiyoushi.utils.attrOrNull
+import keiyoushi.utils.textOrNull
+import keiyoushi.utils.tryParse
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
-import rx.Observable
+import kotlin.time.Instant
 
 // Based On the original manga maniac source
 // MangaCatalog is a network of sites for single franshise sites
 
-abstract class MangaCatalog(
-    override val name: String,
-    override val baseUrl: String,
-    override val lang: String,
-) : HttpSource() {
+abstract class MangaCatalog : KeiSource() {
 
-    override fun headersBuilder() = super.headersBuilder()
-        .set("Referer", "$baseUrl/")
+    // Title and slug of each series of the site
+    abstract val sourceList: List<Pair<String, String>>
 
-    open val sourceList = listOf(
-        Pair(name, baseUrl),
-    ).sortedBy { it.first }.distinctBy { it.second }
+    override val supportsLatest = false
 
-    // Info
+    override suspend fun getPopularMangaList(page: Int): MangasPage = MangasPage(sourceList.map { popularMangaFromPair(it.first, it.second) }, false)
 
-    override val supportsLatest: Boolean = false
-
-    // Popular
-    override fun fetchPopularManga(page: Int): Observable<MangasPage> = Observable.just(
-        MangasPage(sourceList.map { popularMangaFromPair(it.first, it.second) }, false),
-    )
-
-    private fun popularMangaFromPair(name: String, sourceurl: String): SManga = SManga.create().apply {
+    private fun popularMangaFromPair(name: String, slug: String): SManga = SManga.create().apply {
         title = name
-        url = sourceurl
+        url = slug
     }
 
-    override fun popularMangaRequest(page: Int): Request = throw UnsupportedOperationException()
-    override fun popularMangaParse(response: Response): MangasPage = throw UnsupportedOperationException()
+    // Library entries from before slugs hold the absolute series URL, often on a dead host
+    protected open fun mangaSlug(url: String): String = url.trimEnd('/').substringAfterLast('/')
 
-    // Latest
-    override fun latestUpdatesRequest(page: Int): Request = throw UnsupportedOperationException()
-    override fun latestUpdatesParse(response: Response): MangasPage = throw UnsupportedOperationException()
+    override suspend fun getLatestMangaList(page: Int): MangasPage = throw UnsupportedOperationException()
 
-    // Search
-
-    override fun fetchSearchManga(page: Int, query: String, filters: FilterList): Observable<MangasPage> {
-        val mangas = sourceList.filter {
-            it.first.contains(query, ignoreCase = true)
-        }.map {
-            popularMangaFromPair(it.first, it.second)
+    // Romaji titles are only in the slugs
+    override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
+        val slugQuery = query.trim().replace(' ', '-')
+        val mangas = sourceList.filter { (name, slug) ->
+            name.contains(query, ignoreCase = true) || slug.contains(slugQuery, ignoreCase = true)
+        }.map { (name, slug) ->
+            popularMangaFromPair(name, slug)
         }
-        return Observable.just(MangasPage(mangas, false))
+        return MangasPage(mangas, false)
     }
 
-    override fun searchMangaRequest(page: Int, query: String, filters: FilterList) = throw UnsupportedOperationException()
-    override fun searchMangaParse(response: Response) = throw UnsupportedOperationException()
+    override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
+        if (url.host != baseUrl.toHttpUrl().host) return null
+        val slug = mangaSlug(url.encodedPath)
+        return sourceList.firstOrNull { it.second == slug }
+            ?.let { (name, slug) -> popularMangaFromPair(name, slug) }
+    }
 
-    // Get Override
+    override fun getMangaUrl(manga: SManga): String = "$baseUrl/manga/${mangaSlug(manga.url)}/"
 
-    override fun mangaDetailsRequest(manga: SManga): Request = GET(manga.url, headers)
-    override fun chapterListRequest(manga: SManga): Request = GET(manga.url, headers)
-    override fun pageListRequest(chapter: SChapter): Request = GET(chapter.url, headers)
+    // Chapters from before paths hold the absolute URL, often on a dead host
+    override fun getChapterUrl(chapter: SChapter): String = baseUrl + chapterPath(chapter.url)
 
-    // Details
+    private fun chapterPath(url: String): String = if (url.startsWith("http")) url.toHttpUrl().encodedPath else url
 
-    override fun mangaDetailsParse(response: Response): SManga {
-        val document = response.asJsoup()
-        return SManga.create().apply {
-            val info = document.select("div.bg-bg-secondary > div.px-6 > div.flex-col").text()
-            title = document.select("div.container > h1").text()
-            description = if ("Description" in info) info.substringAfter("Description").trim() else info
-            thumbnail_url = document.select("div.flex > img").attr("abs:src")
+    // Details and chapters come from the same page
+    override suspend fun getMangaUpdate(
+        manga: SManga,
+        chapters: List<SChapter>,
+        fetchDetails: Boolean,
+        fetchChapters: Boolean,
+    ): SMangaUpdate {
+        val document = client.get(getMangaUrl(manga), Fetch.DOCUMENT).asJsoup()
+        return SMangaUpdate(mangaDetailsParse(document), chapterListParse(document))
+    }
+
+    // Sites of the network move one at a time to a layout with /series/ and /chapters/ URLs;
+    // their old /manga/ URLs redirect to it
+    open fun mangaDetailsParse(document: Document): SManga = SManga.create().apply {
+        val series = document.selectFirst("section.series-overview")
+        if (series != null) {
+            title = series.selectFirst("h1")!!.text()
+            description = MarkdownDescription.Builder()
+                .description(series.selectFirst(".series-description"))
+                .build()
+            thumbnailUrl = series.selectFirst(".series-cover img")?.attrOrNull("abs:src")
+            genres = series.select(".genre-list a").map { it.text() }
+            status = when (series.selectFirst(".series-facts dt:containsOwn(Status) + dd")?.text()) {
+                "publishing" -> SManga.Status.ONGOING
+                "finished" -> SManga.Status.COMPLETED
+                else -> SManga.Status.UNKNOWN
+            }
+            return@apply
         }
+        val info = document.selectFirst("div.bg-bg-secondary > div.px-6 > div.flex-col")?.textOrNull()
+        title = document.selectFirst("div.container > h1")!!.text()
+        description = MarkdownDescription.Builder()
+            .description(info?.substringAfter("Description"))
+            .build()
+        thumbnailUrl = document.selectFirst("div.flex > img")?.attrOrNull("abs:src")
     }
 
-    // Chapters
-
-    open fun chapterListSelector(): String = "div.w-full > div.bg-bg-secondary > div.grid"
+    open fun chapterListSelector(): String = "div.w-full > div.bg-bg-secondary > div.grid, #chapter-entries li[data-chapter-entry] > a"
 
     open fun chapterFromElement(element: Element): SChapter = SChapter.create().apply {
-        val name1 = element.select(".col-span-4 > a").text()
-        val name2 = element.select(".text-xs:not(a)").text()
-        name = if (name2.isEmpty()) {
-            name1
-        } else {
-            "$name1 - $name2"
+        if (element.hasAttr("href")) {
+            name = element.selectFirst(".chapter-row-copy")!!.text()
+            setUrlWithoutDomain(element.absUrl("href"))
+            dateUpload = Instant.tryParse(element.selectFirst("time")?.attr("datetime"))
+            return@apply
         }
-        url = element.select(".col-span-4 > a").attr("abs:href")
+        val link = element.selectFirst(".col-span-4 > a")!!
+        val subtitle = element.selectFirst(".text-xs:not(a)")?.textOrNull()
+        name = listOfNotNull(link.text(), subtitle).joinToString(" - ")
+        setUrlWithoutDomain(link.absUrl("href"))
     }
 
-    override fun chapterListParse(response: Response): List<SChapter> {
-        val document = response.asJsoup()
-        return document.select(chapterListSelector()).map { chapterFromElement(it) }
-    }
+    private fun chapterListParse(document: Document): List<SChapter> = document.select(chapterListSelector()).map { chapterFromElement(it) }
 
-    // Pages
+    override suspend fun getPageList(chapter: SChapter): List<Page> = pageListParse(client.get(getChapterUrl(chapter), Fetch.DOCUMENT).asJsoup())
 
-    override fun pageListParse(response: Response): List<Page> {
-        val document = response.asJsoup()
-        return document.select("img[data-src]")
-            .mapIndexed { index, img -> Page(index, imageUrl = img.attr("abs:data-src")) }
-    }
-
-    override fun imageUrlParse(response: Response): String = throw UnsupportedOperationException()
+    // First page in src, the lazy-loaded rest in data-src
+    open fun pageListParse(document: Document): List<Page> = document.select("img.js-page:not(noscript img), img.pages__img, figure.page-slot > img")
+        .mapIndexed { index, img -> Page(index, imageUrl = img.attrOrNull("abs:data-src") ?: img.absUrl("src")) }
 }

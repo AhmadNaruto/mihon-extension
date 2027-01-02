@@ -1,7 +1,7 @@
 package eu.kanade.tachiyomi.multisrc.mangotheme
 
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
 import keiyoushi.utils.tryParse
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
@@ -15,9 +15,8 @@ import kotlinx.serialization.json.JsonDecoder
 import kotlinx.serialization.json.JsonNames
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import java.text.SimpleDateFormat
-import java.util.Calendar
-import java.util.Locale
+import java.time.LocalDate
+import kotlin.time.Instant
 
 @Serializable
 class MangoThemeResponse<T>(
@@ -81,11 +80,9 @@ class MangoThemeMangaDto(
             mangaId = id ?: error("Missing manga id"),
             mangaSlug = slug ?: fallbackSlug,
         )
-        thumbnail_url = (coverImage ?: bannerImage).toAbsoluteUrl(cdnUrl)
+        thumbnailUrl = (coverImage ?: bannerImage).toAbsoluteUrl(cdnUrl)
         description = this@MangoThemeMangaDto.description?.takeIf { it.isNotBlank() }
-        genre = tags.map { it.name.trim() }
-            .takeIf { it.isNotEmpty() }
-            ?.joinToString()
+        genres = tags.map { it.name.trim() }
         status = parseStatus(statusName, statusId)
     }
 }
@@ -121,15 +118,15 @@ class MangoThemeChapterDto(
     val totalPages: Int? = null,
 ) {
     fun toSChapter(mangaSlug: String? = null): SChapter = SChapter.create().apply {
-        val formattedNumber = number.formatChapterNumber()
+        val formattedNumber = this@MangoThemeChapterDto.number.formatChapterNumber()
         name = "Capitulo $formattedNumber"
-        chapter_number = number.toFloatOrNull() ?: -1f
+        chapterNumber = this@MangoThemeChapterDto.number.toFloatOrNull() ?: -1f
         url = buildInternalChapterUrl(
             mangaId = mangaId,
             chapterNumber = formattedNumber,
             mangaSlug = mangaSlug,
         )
-        date_upload = parseApiDate(createdAt ?: updatedAt)
+        dateUpload = parseApiDate(createdAt ?: updatedAt)
     }
 }
 
@@ -196,25 +193,16 @@ internal fun parseApiDate(dateString: String?): Long {
         ?.normalizeMidnightOverflow()
         ?: return 0L
 
-    return DATE_FORMATTERS
-        .asSequence()
-        .map { formatter -> formatter.tryParse(normalizedDate) }
-        .firstOrNull { it != 0L }
-        ?: 0L
+    return Instant.tryParse(normalizedDate)
 }
 
 private fun String.normalizeMidnightOverflow(): String {
     val match = MIDNIGHT_OVERFLOW_REGEX.matchEntire(this) ?: return this
-    val parsedDate = DATE_ONLY_FORMAT.tryParse(match.groupValues[1])
-        .takeIf { it != 0L }
+    val nextDay = runCatching { LocalDate.parse(match.groupValues[1]).plusDays(1) }.getOrNull()
         ?: return this
-    val nextDay = Calendar.getInstance().apply {
-        timeInMillis = parsedDate
-        add(Calendar.DAY_OF_MONTH, 1)
-    }
 
     return buildString {
-        append(DATE_ONLY_FORMAT.format(nextDay.time))
+        append(nextDay)
         append('T')
         append("00:")
         append(match.groupValues[2])
@@ -236,29 +224,22 @@ private fun String?.toStoredSlug(): String? = this
     ?.substringAfterLast('/')
     ?.takeIf { it.isNotEmpty() }
 
-private fun parseStatus(statusName: String?, statusId: Int?): Int = when (statusName?.trim()) {
-    "Ativo", "Em Andamento" -> SManga.ONGOING
-    "Conclu\u00eddo" -> SManga.COMPLETED
-    "Hiato", "Pausado" -> SManga.ON_HIATUS
-    "Cancelado" -> SManga.CANCELLED
+private fun parseStatus(statusName: String?, statusId: Int?): SManga.Status = when (statusName?.trim()) {
+    "Ativo", "Em Andamento" -> SManga.Status.ONGOING
+    "Conclu\u00eddo" -> SManga.Status.COMPLETED
+    "Hiato", "Pausado" -> SManga.Status.ON_HIATUS
+    "Cancelado" -> SManga.Status.CANCELLED
     else -> when (statusId) {
-        1, 6 -> SManga.ONGOING
-        2, 5 -> SManga.ON_HIATUS
-        3 -> SManga.COMPLETED
-        4 -> SManga.CANCELLED
-        else -> SManga.UNKNOWN
+        1, 6 -> SManga.Status.ONGOING
+        2, 5 -> SManga.Status.ON_HIATUS
+        3 -> SManga.Status.COMPLETED
+        4 -> SManga.Status.CANCELLED
+        else -> SManga.Status.UNKNOWN
     }
 }
 
 private val MIDNIGHT_OVERFLOW_REGEX =
     Regex("""^(\d{4}-\d{2}-\d{2})T24:(\d{2}:\d{2}(?:\.\d{1,3})?)(.*)$""")
-
-private val DATE_ONLY_FORMAT = SimpleDateFormat("yyyy-MM-dd", Locale.ROOT)
-
-private val DATE_FORMATTERS = listOf(
-    SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSXXX", Locale.ROOT),
-    SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", Locale.ROOT),
-)
 
 private object StringOrNumberSerializer : KSerializer<String> {
     override val descriptor: SerialDescriptor =

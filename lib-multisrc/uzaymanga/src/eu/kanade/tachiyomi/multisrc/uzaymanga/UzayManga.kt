@@ -1,268 +1,94 @@
 package eu.kanade.tachiyomi.multisrc.uzaymanga
 
-import eu.kanade.tachiyomi.network.GET
-import eu.kanade.tachiyomi.network.asObservableSuccess
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.online.HttpSource
+import keiyoushi.network.Fetch
+import keiyoushi.network.get
 import keiyoushi.network.rateLimit
+import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.parseAs
-import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.JsonElement
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
-import okhttp3.Request
-import okhttp3.Response
-import rx.Observable
+import okhttp3.OkHttpClient
 
-abstract class UzayManga(
-    override val name: String,
-    override val baseUrl: String,
-    override val lang: String,
-    override val versionId: Int,
-    private val cdnUrl: String? = null,
-) : HttpSource() {
+abstract class UzayManga : KeiSource() {
 
-    override val supportsLatest = true
+    override fun OkHttpClient.Builder.configureClient(): OkHttpClient.Builder = rateLimit(3) { it.host == baseUrl.toHttpUrl().host }
 
-    override val client = network.client.newBuilder()
-        .rateLimit(3)
-        .build()
+    override suspend fun getPopularMangaList(page: Int): MangasPage = getMangaList(page) {
+        addQueryParameter("sort", "popular")
+    }
 
-    override fun headersBuilder() = super.headersBuilder()
-        .set("Referer", "$baseUrl/")
-
-    // ============================== Popular ==============================
-
-    override fun popularMangaRequest(page: Int): Request {
-        val url = "$baseUrl/manga/__data.json".toHttpUrl().newBuilder()
-            .addQueryParameter("sort", "popular")
+    override suspend fun getLatestMangaList(page: Int): MangasPage {
+        val url = baseUrl.toHttpUrl().newBuilder()
             .addQueryParameter("page", page.toString())
-            .addQueryParameter("x-sveltekit-invalidated", "001")
             .build()
-        return GET(url, headers)
+        return getData(url).parseAs<HomePage>().lastEpisodes.toMangasPage(baseUrl)
     }
 
-    override fun popularMangaParse(response: Response): MangasPage = searchMangaParse(response)
+    override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage = getMangaList(page) {
+        if (query.isNotBlank()) addQueryParameter("search", query)
+        filters.filterIsInstance<SelectFilter>().forEach { it.addTo(this) }
+    }
 
-    // ============================== Latest ===============================
-
-    override fun latestUpdatesRequest(page: Int): Request {
-        val url = "$baseUrl/manga/__data.json".toHttpUrl().newBuilder()
-            .addQueryParameter("sort", "new")
+    private suspend fun getMangaList(page: Int, parameters: HttpUrl.Builder.() -> Unit): MangasPage {
+        val url = "$baseUrl/manga".toHttpUrl().newBuilder()
             .addQueryParameter("page", page.toString())
+            .apply(parameters)
+            .build()
+        return getData(url).parseAs<BrowsePage>().toMangasPage(baseUrl)
+    }
+
+    private suspend fun getData(page: HttpUrl): JsonElement {
+        val url = page.newBuilder()
+            .addPathSegment("__data.json")
+            // Leaves out the data of the two layouts around the page
             .addQueryParameter("x-sveltekit-invalidated", "001")
             .build()
-        return GET(url, headers)
+        return client.get(url, Fetch.XHR).parseAs<SvelteData>().toJson()
     }
 
-    override fun latestUpdatesParse(response: Response): MangasPage = searchMangaParse(response)
-
-    // ============================== Search ===============================
-
-    override fun fetchSearchManga(page: Int, query: String, filters: FilterList): Observable<MangasPage> {
-        if (query.startsWith(URL_SEARCH_PREFIX)) {
-            val slug = query.substringAfter(URL_SEARCH_PREFIX)
-            val url = "$baseUrl/manga/$slug/__data.json".toHttpUrl().newBuilder()
-                .addQueryParameter("x-sveltekit-invalidated", "001")
-                .build()
-
-            return client.newCall(GET(url, headers)).asObservableSuccess().map { response ->
-                val manga = mangaDetailsParse(response)
-                manga.url = "/manga/$slug"
-                MangasPage(listOf(manga), false)
-            }
-        }
-        return super.fetchSearchManga(page, query, filters)
+    override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
+        if (url.host != baseUrl.toHttpUrl().host || url.pathSegments[0] != "manga") return null
+        val slug = url.pathSegments.getOrNull(1)?.takeIf { it.isNotEmpty() } ?: return null
+        return getMangaUpdate(SManga(url = "/manga/$slug", title = ""), emptyList(), fetchDetails = true, fetchChapters = false).manga()
     }
 
-    override fun searchMangaRequest(page: Int, query: String, filters: FilterList): Request {
-        val url = "$baseUrl/manga/__data.json".toHttpUrl().newBuilder()
-            .addQueryParameter("page", page.toString())
-            .addQueryParameter("x-sveltekit-invalidated", "001")
-
-        if (query.isNotBlank()) {
-            url.addQueryParameter("search", query)
-        }
-
-        filters.forEach { filter ->
-            when (filter) {
-                is CategoryFilter -> if (filter.state != 0) url.addQueryParameter("category", filter.toUriPart())
-                is StatusFilter -> if (filter.state != 0) url.addQueryParameter("status", filter.toUriPart())
-                is CountryFilter -> if (filter.state != 0) url.addQueryParameter("country", filter.toUriPart())
-                is SortFilter -> url.addQueryParameter("sort", filter.toUriPart())
-                else -> {}
-            }
-        }
-
-        if (filters.none { it is SortFilter } && query.isBlank()) {
-            url.addQueryParameter("sort", "new")
-        }
-
-        return GET(url.build(), headers)
+    override suspend fun getMangaUpdate(
+        manga: SManga,
+        chapters: List<SChapter>,
+        fetchDetails: Boolean,
+        fetchChapters: Boolean,
+    ): SMangaUpdate {
+        val data = getData(getMangaUrl(manga).toHttpUrl())
+        return SMangaUpdate(
+            data.parseAs<SeriesPage>().series.toSManga(baseUrl),
+            data.parseAs<EpisodeListPage>().series.toSChapterList(),
+        )
     }
 
-    override fun searchMangaParse(response: Response): MangasPage {
-        val dto = response.parseAs<SvelteResponse>()
-        val dataArray = dto.getData() ?: return MangasPage(emptyList(), false)
-        val svelte = SvelteData(dataArray)
+    override val supportsRelatedMangas get() = true
 
-        val root = svelte.getObject(0) ?: return MangasPage(emptyList(), false)
+    override suspend fun getRelatedMangaList(manga: SManga): List<SManga> = getData(getMangaUrl(manga).toHttpUrl())
+        .parseAs<SeriesPage>().recommended.map { it.toSManga(baseUrl) }
 
-        val seriesIdx = root["series"]?.jsonPrimitive?.intOrNull ?: return MangasPage(emptyList(), false)
-        val seriesArray = svelte.getArray(seriesIdx) ?: return MangasPage(emptyList(), false)
-
-        val mangas = seriesArray.mapNotNull {
-            val mangaIdx = it.jsonPrimitive.intOrNull ?: return@mapNotNull null
-            val mangaObj = svelte.getObject(mangaIdx) ?: return@mapNotNull null
-
-            SManga.create().apply {
-                title = svelte.resolveString(mangaObj, "name") ?: return@mapNotNull null
-                val imagePath = svelte.resolveString(mangaObj, "image") ?: ""
-                val baseImgUrl = cdnUrl?.removeSuffix("/") ?: baseUrl.removeSuffix("/")
-                thumbnail_url = if (imagePath.startsWith("http")) imagePath else "$baseImgUrl/${imagePath.removePrefix("/")}"
-                val slug = svelte.resolveString(mangaObj, "slug") ?: return@mapNotNull null
-                url = "/manga/$slug"
-            }
-        }
-
-        val currentPage = svelte.resolveInt(root, "currentPage") ?: 1
-        val totalPages = svelte.resolveInt(root, "totalPages") ?: 1
-
-        return MangasPage(mangas, currentPage < totalPages)
+    override suspend fun getPageList(chapter: SChapter): List<Page> {
+        val images = getData(getChapterUrl(chapter).toHttpUrl()).parseAs<EpisodePage>().episode.images
+        // The images move to another host from time to time
+        val cdnUrl = client.get("$baseUrl/_app/env.js", Fetch.SCRIPT)
+            .parseAs<Settings> { it.substringAfter("env=") }.cdnUrl.toHttpUrl()
+        return images.mapIndexed { index, image -> Page(index, imageUrl = cdnUrl.resolve(image)!!.toString()) }
     }
 
-    // ============================== Details ==============================
-
-    override fun getMangaUrl(manga: SManga): String = "$baseUrl${manga.url}"
-
-    override fun mangaDetailsRequest(manga: SManga): Request {
-        val url = "$baseUrl${manga.url}/__data.json".toHttpUrl().newBuilder()
-            .addQueryParameter("x-sveltekit-invalidated", "001")
-            .build()
-        return GET(url, headers)
-    }
-
-    override fun mangaDetailsParse(response: Response): SManga {
-        val dto = response.parseAs<SvelteResponse>()
-        val dataArray = dto.getData() ?: return SManga.create()
-        val svelte = SvelteData(dataArray)
-        val root = svelte.getObject(0) ?: return SManga.create()
-
-        val seriesIdx = root["series"]?.jsonPrimitive?.intOrNull ?: return SManga.create()
-        val seriesObj = svelte.getObject(seriesIdx) ?: return SManga.create()
-
-        return SManga.create().apply {
-            title = svelte.resolveString(seriesObj, "name") ?: ""
-            val imagePath = svelte.resolveString(seriesObj, "image") ?: ""
-            val baseImgUrl = cdnUrl?.removeSuffix("/") ?: baseUrl.removeSuffix("/")
-            thumbnail_url = if (imagePath.startsWith("http")) imagePath else "$baseImgUrl/${imagePath.removePrefix("/")}"
-            description = svelte.resolveString(seriesObj, "description")
-
-            status = when (svelte.resolveInt(seriesObj, "status")) {
-                1 -> SManga.ONGOING
-                2 -> SManga.COMPLETED
-                3 -> SManga.ON_HIATUS
-                else -> SManga.UNKNOWN
-            }
-
-            val resolvedCatArray = svelte.resolveArray(seriesObj, "resolvedCategories")
-            if (resolvedCatArray != null) {
-                genre = resolvedCatArray.mapNotNull {
-                    val catObjIdx = it.jsonPrimitive.intOrNull ?: return@mapNotNull null
-                    val catObj = svelte.getObject(catObjIdx) ?: return@mapNotNull null
-                    svelte.resolveString(catObj, "title")
-                }.joinToString()
-            }
-        }
-    }
-
-    // ============================= Chapters ==============================
-
-    override fun getChapterUrl(chapter: SChapter): String = "$baseUrl${chapter.url}"
-
-    override fun chapterListRequest(manga: SManga): Request = mangaDetailsRequest(manga)
-
-    override fun chapterListParse(response: Response): List<SChapter> {
-        val dto = response.parseAs<SvelteResponse>()
-        val dataArray = dto.getData() ?: return emptyList()
-        val svelte = SvelteData(dataArray)
-        val root = svelte.getObject(0) ?: return emptyList()
-
-        val seriesIdx = root["series"]?.jsonPrimitive?.intOrNull ?: return emptyList()
-        val seriesObj = svelte.getObject(seriesIdx) ?: return emptyList()
-
-        val seriesSlug = svelte.resolveString(seriesObj, "slug") ?: return emptyList()
-        val chaptersArray = svelte.resolveArray(seriesObj, "SeriesEpisode") ?: return emptyList()
-
-        return chaptersArray.mapNotNull {
-            val chapIdx = it.jsonPrimitive.intOrNull ?: return@mapNotNull null
-            val chapObj = svelte.getObject(chapIdx) ?: return@mapNotNull null
-
-            SChapter.create().apply {
-                val chapName = svelte.resolveString(chapObj, "name")
-                val chapOrder = svelte.resolveString(chapObj, "order")?.removeSuffix(".0")
-                name = buildString {
-                    if (chapOrder != null) append("Bölüm $chapOrder")
-                    if (chapName != null && chapName != chapOrder) {
-                        if (isNotEmpty()) append(" - ")
-                        append(chapName)
-                    }
-                    if (isEmpty()) append("Bölüm")
-                }
-
-                val slug = svelte.resolveString(chapObj, "slug") ?: return@mapNotNull null
-                url = "/manga/$seriesSlug/$slug"
-
-                date_upload = svelte.resolveDate(chapObj, "createdDate")
-            }
-        }
-    }
-
-    // =============================== Pages ===============================
-
-    override fun pageListRequest(chapter: SChapter): Request {
-        val url = "$baseUrl${chapter.url}/__data.json".toHttpUrl().newBuilder()
-            .addQueryParameter("x-sveltekit-invalidated", "001")
-            .build()
-        return GET(url, headers)
-    }
-
-    override fun pageListParse(response: Response): List<Page> {
-        val dto = response.parseAs<SvelteResponse>()
-        val dataArray = dto.getData() ?: return emptyList()
-        val svelte = SvelteData(dataArray)
-
-        val root = svelte.getObject(0) ?: return emptyList()
-        val episodeIdx = root["episode"]?.jsonPrimitive?.intOrNull ?: return emptyList()
-        val episodeObj = svelte.getObject(episodeIdx) ?: return emptyList()
-
-        val imagesArray = svelte.resolveArray(episodeObj, "images") ?: return emptyList()
-
-        return imagesArray.mapIndexedNotNull { index, element ->
-            val imageIdx = element.jsonPrimitive.intOrNull ?: return@mapIndexedNotNull null
-            val imagePath = svelte.getString(imageIdx) ?: return@mapIndexedNotNull null
-
-            val baseImgUrl = cdnUrl?.removeSuffix("/") ?: baseUrl.removeSuffix("/")
-            val imageUrl = if (imagePath.startsWith("http")) imagePath else "$baseImgUrl/${imagePath.removePrefix("/")}"
-            Page(index, imageUrl = imageUrl)
-        }
-    }
-
-    override fun imageUrlParse(response: Response): String = throw UnsupportedOperationException()
-
-    // ============================== Filters ==============================
-
-    override fun getFilterList() = FilterList(
+    override fun getFilterList(data: JsonElement?): FilterList = FilterList(
         SortFilter(),
         CategoryFilter(),
         StatusFilter(),
         CountryFilter(),
     )
-
-    companion object {
-        const val URL_SEARCH_PREFIX = "slug:"
-    }
 }

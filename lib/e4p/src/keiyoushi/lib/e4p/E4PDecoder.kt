@@ -1,6 +1,5 @@
 package keiyoushi.lib.e4p
 
-import android.util.Base64
 import keiyoushi.utils.decodeProto
 import keiyoushi.utils.inflate
 import keiyoushi.utils.rc4
@@ -9,6 +8,7 @@ import keiyoushi.utils.readIntLittleEndian
 import keiyoushi.utils.writeIntBigEndian
 import org.kotlincrypto.hash.blake2.BLAKE2b
 import java.security.MessageDigest
+import kotlin.io.encoding.Base64
 
 class DecodedManifest(val pub: ProtoPub, val pbexSeed: ByteArray?)
 
@@ -80,18 +80,18 @@ class E4PDecoder {
         // RC4-decrypt (iv || data[0...v261]) with 769-byte discard
         val v261 = minOf(wrapper.data.size, 123 + (contentIdBytes[2].toInt() and 0xFF))
         val rc4Input = ByteArray(wrapper.iv.size + v261).apply {
-            System.arraycopy(wrapper.iv, 0, this, 0, wrapper.iv.size)
-            System.arraycopy(wrapper.data, 0, this, wrapper.iv.size, v261)
+            wrapper.iv.copyInto(this)
+            wrapper.data.copyInto(this, wrapper.iv.size, 0, v261)
         }
-        val rc4Out = rc4(rc4Key, rc4Input, 769)
+        val rc4Out = rc4Input.rc4(rc4Key, 769)
 
         // Blowfish-CBC-decrypt the first 32 bytes of the RC4 output
         val newIv = blowfishCbcDecrypt(rc4Out.copyOfRange(0, wrapper.iv.size), blowfishIv)
 
         // RC4-decrypted prefix || original tail
         val newData = ByteArray(wrapper.data.size).apply {
-            System.arraycopy(rc4Out, wrapper.iv.size, this, 0, v261)
-            System.arraycopy(wrapper.data, v261, this, v261, wrapper.data.size - v261)
+            rc4Out.copyInto(this, 0, wrapper.iv.size, wrapper.iv.size + v261)
+            wrapper.data.copyInto(this, v261, v261)
         }
 
         return E4PQSWrapper(
@@ -123,8 +123,8 @@ class E4PDecoder {
         val contentIdBytes = contentId.encodeToByteArray()
         val e = minOf(contentIdBytes.size, 24)
         val material = ByteArray(64).apply {
-            System.arraycopy(contentIdBytes, 0, this, 0, e)
-            System.arraycopy(ALPHABET, 0, this, e, 64 - e)
+            contentIdBytes.copyInto(this, 0, 0, e)
+            ALPHABET.copyInto(this, e, 0, 64 - e)
         }
 
         val key = BLAKE2b(256).apply { update(material) }.digest()
@@ -172,13 +172,12 @@ class E4PDecoder {
         // vF124 in drm_worker.js:
         // 16 bytes of RC4(key="error", data=[fixed 16 bytes], discard=771)
         private val VF124: ByteArray by lazy {
-            rc4(
+            byteArrayOf(
+                0x8F.toByte(), 0x08, 0xBE.toByte(), 0x6C, 0x0F, 0xDE.toByte(),
+                0x6A, 0xF8.toByte(), 0x20, 0xED.toByte(), 0x7E, 0xAF.toByte(),
+                0x0E, 0x52, 0xDD.toByte(), 0x9D.toByte(),
+            ).rc4(
                 key = byteArrayOf(101, 114, 114, 111, 114), // "error"
-                data = byteArrayOf(
-                    0x8F.toByte(), 0x08, 0xBE.toByte(), 0x6C, 0x0F, 0xDE.toByte(),
-                    0x6A, 0xF8.toByte(), 0x20, 0xED.toByte(), 0x7E, 0xAF.toByte(),
-                    0x0E, 0x52, 0xDD.toByte(), 0x9D.toByte(),
-                ),
                 skip = 771,
             )
         }
@@ -201,8 +200,8 @@ class E4PDecoder {
         private class BlowfishTables(val p: IntArray, val s: Array<IntArray>)
 
         private val BLOWFISH: BlowfishTables by lazy {
-            val sBytes = rc4(UNDEFINED_KEY, Base64.decode(BLOWFISH_S_B64, Base64.NO_WRAP), 769)
-            val pBytes = rc4(UNDEFINED_KEY, Base64.decode(BLOWFISH_P_B64, Base64.NO_WRAP), 769)
+            val sBytes = Base64.Mime.withPadding(Base64.PaddingOption.PRESENT_OPTIONAL).decode(BLOWFISH_S_B64).rc4(UNDEFINED_KEY, 769)
+            val pBytes = Base64.Mime.withPadding(Base64.PaddingOption.PRESENT_OPTIONAL).decode(BLOWFISH_P_B64).rc4(UNDEFINED_KEY, 769)
             val p = IntArray(18) { i -> pBytes.readIntLittleEndian(i * 4) }
             val s = Array(4) { box -> IntArray(256) { i -> sBytes.readIntLittleEndian((box * 256 + i) * 4) } }
             BlowfishTables(p, s)

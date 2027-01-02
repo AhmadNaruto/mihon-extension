@@ -1,0 +1,17 @@
+import io.github.keiyoushi.gradle.api.ContentWarning
+
+plugins {
+    alias(kei.plugins.extension)
+}
+
+keiyoushi {
+    name = "PornComix"
+    versionCode = 3
+    contentWarning = ContentWarning.NSFW
+
+    source {
+        lang = "en"
+        baseUrl = "https://bestporncomix.com"
+        versionId = 2
+    }
+}
