@@ -1,7 +1,9 @@
 package eu.kanade.tachiyomi.multisrc.ezmanhwa
 
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.utils.comicTypeLanguage
+import keiyoushi.utils.toMarkdown
 import keiyoushi.utils.tryParse
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -44,22 +46,19 @@ data class EZManhwaSeriesDto(
     fun toSManga() = SManga.create().apply {
         url = slug
         title = this@EZManhwaSeriesDto.title
-        thumbnail_url = cover
+        thumbnailUrl = cover
         author = this@EZManhwaSeriesDto.author?.trim()?.takeIf { it.isNotBlank() }
         artist = this@EZManhwaSeriesDto.artist?.trim()?.takeIf { it.isNotBlank() }
-        description = buildString {
-            this@EZManhwaSeriesDto.description?.let { append(Jsoup.parse(it).text()) }
-            if (!alternativeTitles.isNullOrBlank()) {
-                append("\n\nAlternative Titles: $alternativeTitles")
-            }
-        }.trim().takeIf { it.isNotBlank() }
-        genre = genres?.joinToString { it.name }
+        description = this@EZManhwaSeriesDto.description?.let { Jsoup.parseBodyFragment(it).body().toMarkdown() }
+        altTitles = listOfNotNull(alternativeTitles)
+        genres = this@EZManhwaSeriesDto.genres?.map { it.name }.orEmpty()
+        originalLanguage = comicTypeLanguage(type)
         status = when (this@EZManhwaSeriesDto.status) {
-            "ONGOING", "MASS_RELEASED" -> SManga.ONGOING
-            "COMPLETED" -> SManga.COMPLETED
-            "DROPPED" -> SManga.CANCELLED
-            "HIATUS" -> SManga.ON_HIATUS
-            else -> SManga.UNKNOWN
+            "ONGOING", "MASS_RELEASED" -> SManga.Status.ONGOING
+            "COMPLETED" -> SManga.Status.COMPLETED
+            "DROPPED" -> SManga.Status.DROPPED
+            "HIATUS" -> SManga.Status.ON_HIATUS
+            else -> SManga.Status.UNKNOWN
         }
     }
 }
@@ -79,16 +78,18 @@ data class EZManhwaChapterDto(
     val slug: String,
     val number: Double? = null,
     val title: String? = null,
+    val cover: String? = null,
     val requiresPurchase: Boolean? = null,
     val createdAt: String? = null,
+    val becameFreeAt: String? = null,
 ) {
     fun toSChapter(seriesSlug: String) = SChapter.create().apply {
         // Unified URL format: series/{seriesSlug}/chapters/{chapterSlug}
         // pageListRequest uses: $apiUrl/${chapter.url}
         // getChapterUrl uses:   $baseUrl/${chapter.url.replace("/chapters/", "/")}
         url = "series/$seriesSlug/chapters/$slug"
-        val prefix = if (requiresPurchase == true) "\uD83D\uDD12 " else ""
-        val numStr = number?.let {
+        contentAccess = if (requiresPurchase == true) SChapter.ContentAccess.Locked else SChapter.ContentAccess.Open
+        val numStr = this@EZManhwaChapterDto.number?.let {
             if (it % 1.0 == 0.0) it.toInt().toString() else it.toString()
         } ?: ""
 
@@ -105,9 +106,10 @@ data class EZManhwaChapterDto(
             }
         }
 
-        name = prefix + chapterName
-        chapter_number = number?.toFloat() ?: -1f
-        date_upload = EZMANHWA_DATE_FORMAT.tryParse(createdAt)
+        name = chapterName
+        number = this@EZManhwaChapterDto.number ?: Double.NaN
+        dateUpload = EZMANHWA_DATE_FORMAT.tryParse(becameFreeAt ?: createdAt)
+        thumbnail = cover?.let { SChapter.Thumbnail(it) }
     }
 
     private fun isChapterTitle(title: String, numStr: String): Boolean = title.contains(numStr) && CHAPTER_PREFIX_REGEX.matches(title)

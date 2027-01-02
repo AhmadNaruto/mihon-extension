@@ -2,179 +2,158 @@ package eu.kanade.tachiyomi.multisrc.foolslide
 
 import androidx.preference.CheckBoxPreference
 import androidx.preference.PreferenceScreen
-import eu.kanade.tachiyomi.network.GET
-import eu.kanade.tachiyomi.network.POST
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.online.HttpSource
-import eu.kanade.tachiyomi.util.asJsoup
+import keiyoushi.network.Fetch
+import keiyoushi.network.get
+import keiyoushi.network.post
+import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
+import keiyoushi.utils.MarkdownDescription
+import keiyoushi.utils.asJsoup
 import keiyoushi.utils.getPreferencesLazy
-import keiyoushi.utils.tryParse
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
+import keiyoushi.utils.parseAs
+import keiyoushi.utils.parseCount
+import keiyoushi.utils.selectLast
+import keiyoushi.utils.tryParseDate
 import okhttp3.FormBody
-import okhttp3.Request
-import okhttp3.Response
+import okhttp3.Headers
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.OkHttpClient
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
-import uy.kohesive.injekt.Injekt
-import uy.kohesive.injekt.api.get
-import java.text.SimpleDateFormat
-import java.util.Calendar
-import java.util.Date
+import org.jsoup.nodes.TextNode
+import java.time.LocalDate
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+import java.time.format.DateTimeFormatterBuilder
+import java.time.temporal.ChronoField
+import java.time.temporal.ChronoUnit
 import java.util.Locale
 
-abstract class FoolSlide(
-    override val name: String,
-    override val baseUrl: String,
-    override val lang: String,
-    open val urlModifier: String = "",
-) : HttpSource(),
+abstract class FoolSlide :
+    KeiSource(),
     ConfigurableSource {
 
-    override val supportsLatest = true
+    protected open val urlModifier = ""
 
-    private val json by lazy { Injekt.get<Json>() }
+    override suspend fun getPopularMangaList(page: Int): MangasPage {
+        val document = client.get("$baseUrl$urlModifier/directory/$page/", Fetch.DOCUMENT).asJsoup()
+        return MangasPage(
+            mangas = document.select(popularMangaSelector()).map(::popularMangaFromElement),
+            hasNextPage = document.selectFirst(popularMangaNextPageSelector()) != null,
+        )
+    }
 
     open fun popularMangaSelector() = "div.group"
 
-    override fun popularMangaRequest(page: Int): Request = GET("$baseUrl$urlModifier/directory/$page/", headers)
-
-    private val latestUpdatesUrls = mutableSetOf<String>()
-
-    override fun latestUpdatesParse(response: Response): MangasPage {
-        val document = response.asJsoup()
-
-        val mangas = document.select(latestUpdatesSelector()).map { element ->
-            latestUpdatesFromElement(element)
-        }
-
-        val hasNextPage = latestUpdatesNextPageSelector()?.let { selector ->
-            document.select(selector).first() != null
-        } ?: false
-
-        val newMangas = mangas.distinctBy { it.url }.filter {
-            latestUpdatesUrls.add(it.url)
-        }
-
-        return MangasPage(newMangas, hasNextPage)
-    }
-
-    open fun latestUpdatesSelector() = "div.group"
-
-    override fun latestUpdatesRequest(page: Int): Request {
-        if (page == 1) latestUpdatesUrls.clear()
-        return GET("$baseUrl$urlModifier/latest/$page/")
-    }
-
-    override fun popularMangaParse(response: Response): MangasPage {
-        val document = response.asJsoup()
-
-        val mangas = document.select(popularMangaSelector()).map { element ->
-            popularMangaFromElement(element)
-        }
-
-        val hasNextPage = popularMangaNextPageSelector().let { selector ->
-            document.select(selector).first() != null
-        }
-
-        return MangasPage(mangas, hasNextPage)
-    }
-
-    open fun popularMangaFromElement(element: Element) = SManga.create().apply {
-        element.select("a[title]").first()!!.let {
-            setUrlWithoutDomain(it.attr("href"))
-            title = it.text()
-        }
-        element.select("img").first()?.let {
-            thumbnail_url = it.absUrl("src").replace("/thumb_", "/")
-        }
-    }
-
-    open fun latestUpdatesFromElement(element: Element) = SManga.create().apply {
-        element.select("a[title]").first()!!.let {
-            setUrlWithoutDomain(it.attr("href"))
-            title = it.text()
-        }
+    open fun popularMangaFromElement(element: Element): SManga = mangaFromElement(element).apply {
+        thumbnailUrl = element.selectFirst("img")?.let(::coverUrl)
     }
 
     open fun popularMangaNextPageSelector() = "div.next"
 
-    open fun latestUpdatesNextPageSelector(): String? = "div.next"
-
-    override fun searchMangaRequest(page: Int, query: String, filters: FilterList): Request {
-        val searchHeaders = headersBuilder().add("Content-Type", "application/x-www-form-urlencoded").build()
-        val form = FormBody.Builder().add("search", query).build()
-        return POST("$baseUrl$urlModifier/search/", searchHeaders, form)
+    override suspend fun getLatestMangaList(page: Int): MangasPage {
+        val document = client.get("$baseUrl$urlModifier/latest/$page/", Fetch.DOCUMENT).asJsoup()
+        return MangasPage(
+            mangas = document.select(latestUpdatesSelector()).map(::latestUpdatesFromElement),
+            hasNextPage = document.selectFirst(latestUpdatesNextPageSelector()) != null,
+        )
     }
 
-    override fun searchMangaParse(response: Response): MangasPage {
-        val document = response.asJsoup()
+    open fun latestUpdatesSelector() = "div.group"
 
-        val mangas = document.select(searchMangaSelector()).map { element ->
-            searchMangaFromElement(element)
-        }
+    open fun latestUpdatesFromElement(element: Element): SManga = mangaFromElement(element)
 
-        val hasNextPage = searchMangaNextPageSelector().let { selector ->
-            document.select(selector).first() != null
-        }
+    open fun latestUpdatesNextPageSelector() = "div.next"
 
-        return MangasPage(mangas, hasNextPage)
+    // All the results come on one page
+    override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
+        val form = FormBody.Builder().add("search", query).build()
+        val document = client.post("$baseUrl$urlModifier/search/", Fetch.DOCUMENT, form).asJsoup()
+        return MangasPage(document.select(searchMangaSelector()).map(::searchMangaFromElement), hasNextPage = false)
     }
 
     open fun searchMangaSelector() = "div.group"
 
-    open fun searchMangaFromElement(element: Element): SManga {
-        val manga = SManga.create()
-        element.select("a[title]").first()!!.let {
-            manga.setUrlWithoutDomain(it.attr("href"))
-            manga.title = it.text()
-        }
-        return manga
+    open fun searchMangaFromElement(element: Element): SManga = mangaFromElement(element)
+
+    private fun mangaFromElement(element: Element): SManga {
+        val link = element.selectFirst("a[title]")!!
+        return SManga(url = link.absUrl("href").toHttpUrl().encodedPath, title = link.text())
     }
 
-    open fun searchMangaNextPageSelector() = "a:has(span.next)"
+    private fun coverUrl(image: Element): String = image.absUrl("src").replace("/thumb_", "/")
 
-    override fun mangaDetailsRequest(manga: SManga) = allowAdult(super.mangaDetailsRequest(manga))
+    override suspend fun getMangaUpdate(
+        manga: SManga,
+        chapters: List<SChapter>,
+        fetchDetails: Boolean,
+        fetchChapters: Boolean,
+    ): SMangaUpdate {
+        val document = client.get(getMangaUrl(manga), adultHeaders, Fetch.DOCUMENT).asJsoup()
+        return SMangaUpdate(
+            manga = { if (fetchDetails) mangaDetailsParse(document).apply { url = manga.url } else manga },
+            chapters = { document.select(chapterListSelector()).map(::chapterFromElement) },
+        )
+    }
 
     protected open val mangaDetailsInfoSelector = "div.info"
 
-    // if there's no image on the details page, get the first page of the first chapter
-    protected fun getDetailsThumbnail(document: Document, urlSelector: String = chapterUrlSelector): String? = document.select("div.thumbnail img, table.thumb img").firstOrNull()?.attr("abs:src")
-        ?: document.select(chapterListSelector()).lastOrNull()?.select(urlSelector)?.attr("abs:href")
-            ?.let { url -> client.newCall(allowAdult(GET(url))).execute() }
-            ?.use { response -> pageListParse(response).firstOrNull()?.imageUrl }
-
-    override fun mangaDetailsParse(response: Response): SManga = mangaDetailsParse(response.asJsoup())
-
-    open fun mangaDetailsParse(document: Document) = SManga.create().apply {
-        document.select(mangaDetailsInfoSelector).firstOrNull()?.html()?.let { infoHtml ->
-            author = Regex("""(?i)(Author|Autore)</b>:\s?([^\n<]*)[\n<]""").find(infoHtml)?.groupValues?.get(2)
-            artist = Regex("""Artist</b>:\s?([^\n<]*)[\n<]""").find(infoHtml)?.groupValues?.get(1)
-            description = Regex("""(?i)(Synopsis|Description|Trama)</b>:\s?([^\n<]*)[\n<]""").find(infoHtml)?.groupValues?.get(2)
+    open suspend fun mangaDetailsParse(document: Document): SManga {
+        val info = document.selectFirst(mangaDetailsInfoSelector)
+        val facts = info?.select("b").orEmpty().associate { label ->
+            val value = (label.nextSibling() as? TextNode)?.wholeText.orEmpty()
+            label.text().lowercase() to value.trim().removePrefix(":").trim()
         }
-        thumbnail_url = getDetailsThumbnail(document)
+        fun fact(vararg names: String) = facts.entries
+            .firstOrNull { (label, value) -> value.isNotEmpty() && names.any { it in label } }
+            ?.value
+        return SManga(
+            url = document.location().toHttpUrl().encodedPath,
+            title = document.title().substringBeforeLast(" :: "),
+            thumbnailUrl = getDetailsThumbnail(document),
+            author = fact("author", "autore"),
+            artist = fact("artist"),
+            description = MarkdownDescription.Builder()
+                .description(fact("synopsis", "description", "descripción", "trama"))
+                .build(),
+            stats = SManga.Stats(views = info?.let(::viewCount)),
+        )
     }
+
+    // Some readers count the views of their series and chapters
+    private fun viewCount(element: Element): Long? = VIEWS_REGEX.find(element.text())?.groupValues?.get(1)?.parseCount()
+
+    // If there's no image on the details page, get the first page of the first chapter
+    private suspend fun getDetailsThumbnail(document: Document): String? {
+        document.selectFirst("div.thumbnail img, table.thumb img")?.let { return coverUrl(it) }
+        val chapter = document.selectLast(chapterListSelector())?.selectFirst(chapterUrlSelector) ?: return null
+        val reader = client.get(chapter.absUrl("href"), adultHeaders, Fetch.DOCUMENT).asJsoup()
+        return pageListParse(reader).firstOrNull()?.imageUrl
+    }
+
+    protected val preferences by getPreferencesLazy()
 
     protected open val allowAdult: Boolean
         get() = preferences.getBoolean("adult", true)
 
-    private fun allowAdult(request: Request): Request {
-        val form = FormBody.Builder().add("adult", allowAdult.toString()).build()
-        return POST(request.url.toString(), headers, form)
-    }
+    protected val adultHeaders: Headers get() = headersBuilder().add("Adult", "true").build()
 
-    override fun chapterListRequest(manga: SManga) = allowAdult(super.chapterListRequest(manga))
+    override fun OkHttpClient.Builder.configureClient() = sendAdultForm()
 
-    override fun chapterListParse(response: Response): List<SChapter> {
-        val document = response.asJsoup()
-        return document.select(chapterListSelector()).map { chapterFromElement(it) }
+    protected fun OkHttpClient.Builder.sendAdultForm(): OkHttpClient.Builder = addInterceptor { chain ->
+        val request = chain.request()
+        if (request.header("Adult") != "true") return@addInterceptor chain.proceed(request)
+        val newRequest = request.newBuilder().removeHeader("Adult")
+        if (allowAdult) {
+            newRequest.header("Origin", baseUrl).post(FormBody.Builder().add("adult", "true").build())
+        }
+        chain.proceed(newRequest.build())
     }
 
     open fun chapterListSelector() = "div.group div.element, div.list div.element"
@@ -183,161 +162,88 @@ abstract class FoolSlide(
 
     protected open val chapterUrlSelector = "a[title]"
 
-    open fun chapterFromElement(element: Element) = SChapter.create().apply {
-        val urlElement = element.select(chapterUrlSelector).first()!!
-        val dateElement = element.select(chapterDateSelector).first()!!
-        setUrlWithoutDomain(urlElement.attr("href"))
-        name = urlElement.text()
-        date_upload = parseChapterDate(dateElement.text().substringAfter(", ")) ?: 0
+    open fun chapterFromElement(element: Element): SChapter {
+        val link = element.selectFirst(chapterUrlSelector)!!
+        val release = element.selectFirst(chapterDateSelector)!!
+        val url = link.absUrl("href").toHttpUrl().encodedPath
+        val numbers = CHAPTER_PATH.find(url)?.groupValues
+        return SChapter(
+            url = url,
+            name = link.text(),
+            volume = numbers?.let { it[1].toInt() }?.takeIf { it > 0 },
+            // One-shots and prologues are chapter 0, only their name tells them apart
+            number = numbers?.let { "${it[2]}.${it[3].ifEmpty { "0" }}".toDouble() }?.takeIf { it > 0 } ?: Double.NaN,
+            scanlators = release.select("a").eachText(),
+            dateUpload = parseChapterDate(release.ownText().substringAfter(", ")),
+            stats = SChapter.Stats(views = viewCount(element)),
+        )
     }
 
-    protected open fun parseChapterDate(date: String): Long? {
-        val lcDate = date.lowercase(Locale.ROOT)
-        if (lcDate.endsWith(" ago")) {
-            parseRelativeDate(lcDate)?.let { return it }
+    protected fun parseChapterDate(date: String): Long {
+        val text = date.lowercase()
+        val today = ZonedDateTime.now().truncatedTo(ChronoUnit.DAYS)
+        val day = when {
+            text.endsWith(" ago") -> parseRelativeDate(text)
+            text.startsWith("yesterday") -> today.minusDays(1)
+            text.startsWith("today") -> today
+            text.startsWith("tomorrow") -> today.plusDays(1)
+            else -> null
         }
-
-        // Handle 'yesterday' and 'today', using midnight
-        var relativeDate: Calendar? = null
-        // Result parsed but no year, copy current year over
-        when {
-            lcDate.startsWith("yesterday") -> {
-                relativeDate = Calendar.getInstance()
-                relativeDate.add(Calendar.DAY_OF_MONTH, -1) // yesterday
-                relativeDate.set(Calendar.HOUR_OF_DAY, 0)
-                relativeDate.set(Calendar.MINUTE, 0)
-                relativeDate.set(Calendar.SECOND, 0)
-                relativeDate.set(Calendar.MILLISECOND, 0)
-            }
-
-            lcDate.startsWith("today") -> {
-                relativeDate = Calendar.getInstance()
-                relativeDate.set(Calendar.HOUR_OF_DAY, 0)
-                relativeDate.set(Calendar.MINUTE, 0)
-                relativeDate.set(Calendar.SECOND, 0)
-                relativeDate.set(Calendar.MILLISECOND, 0)
-            }
-
-            lcDate.startsWith("tomorrow") -> {
-                relativeDate = Calendar.getInstance()
-                relativeDate.add(Calendar.DAY_OF_MONTH, +1) // tomorrow
-                relativeDate.set(Calendar.HOUR_OF_DAY, 0)
-                relativeDate.set(Calendar.MINUTE, 0)
-                relativeDate.set(Calendar.SECOND, 0)
-                relativeDate.set(Calendar.MILLISECOND, 0)
-            }
-        }
-
-        relativeDate?.timeInMillis?.let {
-            return it
-        }
-
-        var result = DATE_FORMAT_1.parseOrNull(date)
-
-        for (dateFormat in DATE_FORMATS_WITH_ORDINAL_SUFFIXES) {
-            if (result == null) {
-                result = dateFormat.parseOrNull(date)
-            } else {
-                break
-            }
-        }
-
-        for (dateFormat in DATE_FORMATS_WITH_ORDINAL_SUFFIXES_NO_YEAR) {
-            if (result == null) {
-                result = dateFormat.parseOrNull(date)
-
-                if (result != null) {
-                    // Result parsed but no year, copy current year over
-                    result = Calendar.getInstance().apply {
-                        time = result
-                        set(Calendar.YEAR, Calendar.getInstance().get(Calendar.YEAR))
-                    }.time
-                }
-            } else {
-                break
-            }
-        }
-
-        return result?.time ?: 0L
+        if (day != null) return day.toInstant().toEpochMilli()
+        val dateOnly = date.replace(ORDINAL_SUFFIX, "")
+        return DATE_FORMATS.firstNotNullOfOrNull { format -> format.tryParseDate(dateOnly).takeIf { it > 0 } } ?: 0L
     }
 
     /**
      * Parses dates in this form:
      * `11 days ago`
      */
-    private fun parseRelativeDate(date: String): Long? {
-        val trimmedDate = date.split(" ")
-
-        if (trimmedDate[2] != "ago") return null
-
-        val number = trimmedDate[0].toIntOrNull() ?: return null
-        val unit = trimmedDate[1].removeSuffix("s") // Remove 's' suffix
-
-        val now = Calendar.getInstance()
-
-        // Map English unit to Java unit
-        val javaUnit = when (unit) {
-            "year", "yr" -> Calendar.YEAR
-            "month" -> Calendar.MONTH
-            "week", "wk" -> Calendar.WEEK_OF_MONTH
-            "day" -> Calendar.DAY_OF_MONTH
-            "hour", "hr" -> Calendar.HOUR
-            "minute", "min" -> Calendar.MINUTE
-            "second", "sec" -> Calendar.SECOND
-            else -> return null
+    private fun parseRelativeDate(date: String): ZonedDateTime? {
+        val (number, name) = RELATIVE_DATE.matchEntire(date)?.destructured ?: return null
+        val unit = when (name) {
+            "year", "yr" -> ChronoUnit.YEARS
+            "month" -> ChronoUnit.MONTHS
+            "week", "wk" -> ChronoUnit.WEEKS
+            "day" -> ChronoUnit.DAYS
+            "hour", "hr" -> ChronoUnit.HOURS
+            "minute", "min" -> ChronoUnit.MINUTES
+            else -> ChronoUnit.SECONDS
         }
-
-        now.add(javaUnit, -number)
-
-        return now.timeInMillis
+        return ZonedDateTime.now().minus(number.toLong(), unit)
     }
 
-    private fun SimpleDateFormat.parseOrNull(string: String): Date? {
-        val time = this.tryParse(string)
-        return if (time == 0L) null else Date(time)
-    }
-
-    override fun pageListRequest(chapter: SChapter) = allowAdult(super.pageListRequest(chapter))
-
-    override fun pageListParse(response: Response): List<Page> = pageListParse(response.asJsoup())
+    override suspend fun getPageList(chapter: SChapter): List<Page> = pageListParse(client.get(getChapterUrl(chapter), adultHeaders, Fetch.DOCUMENT).asJsoup())
 
     open fun pageListParse(document: Document): List<Page> {
-        val doc = document.toString()
-        val jsonStr = doc.substringAfter("var pages = ").substringBefore(";")
-        val pages = json.parseToJsonElement(jsonStr).jsonArray
-        return pages.mapIndexed { i, jsonEl ->
-            // Create dummy element to resolve relative URL
-            val absUrl = document.createElement("a")
-                .attr("href", jsonEl.jsonObject["url"]!!.jsonPrimitive.content)
-                .absUrl("href")
-            Page(i, "", absUrl)
+        val pages = document.selectFirst("script:containsData(var pages = )")!!.data()
+            .substringAfter("var pages = ")
+            .substringBefore("];")
+        val reader = document.location().toHttpUrl()
+        return "$pages]".parseAs<List<PageDto>>().mapIndexed { index, page ->
+            Page(index, imageUrl = reader.resolve(page.url)!!.toString())
         }
     }
-
-    override fun imageUrlParse(response: Response): String = throw UnsupportedOperationException()
-
-    protected val preferences by getPreferencesLazy()
 
     override fun setupPreferenceScreen(screen: PreferenceScreen) {
         CheckBoxPreference(screen.context).apply {
             key = "adult"
-            summary = "Show adult content"
+            title = "Show adult content"
             setDefaultValue(true)
-
-            setOnPreferenceChangeListener { _, newValue ->
-                preferences.edit().putBoolean(key, newValue as Boolean).commit()
-            }
         }.let(screen::addPreference)
     }
 
     companion object {
-        private val ORDINAL_SUFFIXES = listOf("st", "nd", "rd", "th")
-        private val DATE_FORMAT_1 = SimpleDateFormat("yyyy.MM.dd", Locale.US)
-        private val DATE_FORMATS_WITH_ORDINAL_SUFFIXES = ORDINAL_SUFFIXES.map {
-            SimpleDateFormat("dd'$it' MMMM, yyyy", Locale.US)
-        }
-        private val DATE_FORMATS_WITH_ORDINAL_SUFFIXES_NO_YEAR = ORDINAL_SUFFIXES.map {
-            SimpleDateFormat("dd'$it' MMMM", Locale.US)
-        }
+        // "/read/<series>/<language>/<volume>/<chapter>/", then the part of a split chapter
+        private val CHAPTER_PATH = Regex("""/read/[^/]+/[^/]+/(\d+)/(\d+)/(?:(\d+)/)?""")
+        private val VIEWS_REGEX = Regex("""(?:Readings|Lecturas): (\d+)""")
+        private val RELATIVE_DATE = Regex("""(\d+) (year|yr|month|week|wk|day|hour|hr|minute|min|second|sec)s? ago""")
+        private val ORDINAL_SUFFIX = Regex("""(?<=\d)(?:st|nd|rd|th)\b""")
+        private val DATE_FORMATS = listOf(
+            DateTimeFormatter.ofPattern("yyyy.MM.dd", Locale.US),
+            DateTimeFormatter.ofPattern("d MMMM, yyyy", Locale.US),
+            DateTimeFormatterBuilder().appendPattern("d MMMM")
+                .parseDefaulting(ChronoField.YEAR, LocalDate.now().year.toLong())
+                .toFormatter(Locale.US),
+        )
     }
 }

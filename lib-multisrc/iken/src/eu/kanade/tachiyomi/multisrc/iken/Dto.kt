@@ -1,19 +1,64 @@
 package eu.kanade.tachiyomi.multisrc.iken
 
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import keiyoushi.utils.tryParse
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.utils.comicTypeLanguage
+import keiyoushi.utils.toMarkdown
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import org.jsoup.Jsoup
-import java.text.SimpleDateFormat
-import java.util.Locale
+import kotlin.time.Instant
 
 @Serializable
 class SearchResponse(
     val posts: List<Manga>,
     val totalCount: Int,
+)
+
+@Serializable
+class PostsResponse(
+    val novelPosts: List<NovelPost>,
+    val novelTotalCount: Int,
+)
+
+@Serializable
+class NovelPost(
+    val id: Int,
+)
+
+@Serializable
+class MangaDto(
+    val totalChapterCount: Int? = null,
+    val post: Manga,
+)
+
+@Serializable
+class ChapterDto(
+    val post: ChapterPost,
+)
+
+@Serializable
+class ChapterPost(
+    val chapters: List<Chapter>,
+)
+
+@Serializable
+class PageResponse(
+    val chapter: Page,
+)
+
+@Serializable
+class ViewQuery(
+    val postId: Int?,
+    val chapterId: Int?,
+)
+
+@Serializable
+class RelatedMangaDto(
+    val recommendations: List<Manga>,
 )
 
 @Serializable
@@ -31,6 +76,7 @@ class Manga(
     private val seriesType: String? = null,
     private val seriesStatus: String? = null,
     private val genres: List<Genre> = emptyList(),
+    val chapters: List<Chapter> = emptyList(),
 ) {
 
     val isNovel: Boolean
@@ -39,30 +85,31 @@ class Manga(
     fun toSManga() = SManga.create().apply {
         url = "$slug#$id"
         title = postTitle
-        thumbnail_url = featuredImage
+        thumbnailUrl = featuredImage
         author = this@Manga.author?.takeUnless { it.isEmpty() }
         artist = this@Manga.artist?.takeUnless { it.isEmpty() }
         description = getDescription(postContent)
-        genre = getGenres()
+        altTitles = listOfNotNull(alternativeTitles)
+        genres = getGenres()
+        originalLanguage = comicTypeLanguage(seriesType)
         status = getStatus()
+        memo = buildJsonObject {
+            put("id", id)
+            put("slug", slug)
+        }
     }
 
-    fun getDescription(postContent: String?) = buildString {
-        postContent?.takeUnless { it.isEmpty() }?.let { desc ->
-            append(Jsoup.parse(desc.replace("\n", "<br>")).text())
-        }
-        alternativeTitles?.takeUnless { it.isEmpty() }?.let { altName ->
-            append("\n\n")
-            append("Alternative Names: ")
-            append(altName)
-        }
-    }.trim()
+    fun getDescription(postContent: String?) = postContent?.takeUnless { it.isEmpty() }
+        ?.let { Jsoup.parse(it.replace("\n", "<br>")).toMarkdown() }
+        .orEmpty()
 
     private fun getStatus() = when (seriesStatus) {
-        "ONGOING", "COMING_SOON" -> SManga.ONGOING
-        "COMPLETED" -> SManga.COMPLETED
-        "CANCELLED", "DROPPED" -> SManga.CANCELLED
-        else -> SManga.UNKNOWN
+        "ONGOING", "MASS_RELEASED" -> SManga.Status.ONGOING
+        "COMING_SOON" -> SManga.Status.UPCOMING
+        "COMPLETED" -> SManga.Status.COMPLETED
+        "CANCELLED" -> SManga.Status.CANCELLED
+        "DROPPED" -> SManga.Status.DROPPED
+        else -> SManga.Status.UNKNOWN
     }
 
     private fun getGenres() = buildList {
@@ -73,7 +120,7 @@ class Manga(
             else -> {}
         }
         genres.forEach { add(it.name) }
-    }.distinct().joinToString()
+    }.distinct()
 }
 
 @Serializable
@@ -88,47 +135,35 @@ class DescriptionDto(
 )
 
 @Serializable
-class Post<T>(val post: T)
-
-@Serializable
-class RelatedMangaDto(
-    val recommendations: List<Manga>,
-)
-
-@Serializable
-class ChapterListResponse(
-    val isNovel: Boolean = false,
-    val slug: String? = null,
-    val id: Int? = null,
-    val chapters: List<Chapter>,
-)
-
-@Serializable
 class Chapter(
     private val id: Int,
     private val slug: String,
     private val number: JsonPrimitive,
     private val title: String? = null,
     private val createdAt: String,
-    private val chapterStatus: String,
-    private val isAccessible: Boolean,
     private val isLocked: Boolean? = false,
     private val isTimeLocked: Boolean? = false,
     private val mangaPost: MangaPostDto? = null,
+    private val price: Int? = 0,
+    private val chapterPurchased: Boolean? = false,
+    private val featuredImage: String?,
 ) {
-    fun isPublic() = chapterStatus == "PUBLIC"
 
-    fun isAccessible() = isAccessible
-
-    fun isLocked() = (isLocked == true) || (isTimeLocked == true)
+    fun isLocked() = (isLocked == true) || (isTimeLocked == true) || (chapterPurchased == false && price != 0)
 
     fun toSChapter(mangaSlug: String?) = SChapter.create().apply {
-        val prefix = if (!isAccessible()) "🔒 " else ""
+        val prefix = if (isLocked()) "🔒 " else ""
         val suffix = if (!title.isNullOrBlank()) " - $title" else ""
         val seriesSlug = (mangaSlug ?: mangaPost?.slug)!!
         url = "/series/$seriesSlug/$slug#$id"
-        name = "${prefix}Chapter $number$suffix"
-        date_upload = dateFormat.tryParse(createdAt)
+        name = "${prefix}Chapter ${this@Chapter.number}$suffix"
+        dateUpload = Instant.parseOrNull(createdAt)?.toEpochMilliseconds() ?: 0L
+        thumbnail = featuredImage?.takeUnless { it.isEmpty() }?.let { SChapter.Thumbnail(it) }
+        memo = buildJsonObject {
+            put("seriesSlug", seriesSlug)
+            put("slug", slug)
+            put("id", id)
+        }
     }
 }
 
@@ -138,19 +173,7 @@ class MangaPostDto(
 )
 
 @Serializable
-class PageResponse(
-    val chapter: Page,
-)
-
-@Serializable
-class PageParseDto(
-    val url: String,
-    val order: Int? = null,
-)
-
-@Serializable
 class Page(
-    val id: Int? = null,
     val images: List<PageParseDto>,
     val isPermanentlyLocked: Boolean = false,
     val isLockedByCoins: Boolean = false,
@@ -158,9 +181,7 @@ class Page(
 )
 
 @Serializable
-class ViewQuery(
-    val postId: Int?,
-    val chapterId: Int?,
+class PageParseDto(
+    val url: String,
+    val order: Int? = null,
 )
-
-private val dateFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.ENGLISH)
